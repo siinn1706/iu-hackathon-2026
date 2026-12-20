@@ -47,6 +47,8 @@ import {
   planViolationSnap,
   resolveViolationPlacement,
 } from "./lib/violation-snap";
+import { isGestureLive, isReportCurrentAfterFlush, planGestureCommit, withPose } from "./lib/editor-guards";
+import { redoStep, undoStep } from "./lib/undo-history";
 import { BenchmarkView, type BenchmarkControl } from "./components/BenchmarkView";
 import { CadCanvas } from "./components/CadCanvas";
 import { ComplianceDrawer } from "./components/ComplianceDrawer";
@@ -463,12 +465,8 @@ export default function App() {
 
   const handlePreviewPose = useCallback(
     (instanceId: string, nextPose: RigidPose) => {
-      if (interactionDocIdRef.current !== inputDocIdRef.current) return;
-      const next = latestStatesRef.current.map((s) =>
-        s.instanceId === instanceId
-          ? { ...s, pose: nextPose, rawOverride: undefined }
-          : s
-      );
+      if (!isGestureLive(interactionDocIdRef.current, inputDocIdRef.current)) return;
+      const next = withPose(latestStatesRef.current, instanceId, nextPose);
       latestStatesRef.current = next;
       setEditorStates(next);
       bumpRevision();
@@ -482,8 +480,14 @@ export default function App() {
       const gestureDocId = interactionDocIdRef.current;
       interactionDocIdRef.current = null;
       // A document load during the gesture already reset the editor; nothing to commit.
-      if (gestureDocId !== inputDocIdRef.current) return;
-      if (!latestStatesRef.current.some((s) => s.instanceId === instanceId)) {
+      const nextStates = planGestureCommit(
+        gestureDocId,
+        inputDocIdRef.current,
+        latestStatesRef.current,
+        instanceId,
+        finalPose
+      );
+      if (!nextStates) {
         preInteractionSnapshotRef.current = null;
         return;
       }
@@ -493,11 +497,6 @@ export default function App() {
       }
       const prevSnap = preInteractionSnapshotRef.current ?? latestStatesRef.current;
       preInteractionSnapshotRef.current = null;
-      const nextStates = latestStatesRef.current.map((s) =>
-        s.instanceId === instanceId
-          ? { ...s, pose: finalPose, rawOverride: undefined }
-          : s
-      );
       const item = nextStates.find((s) => s.instanceId === instanceId);
       commitEditorMutation(
         nextStates,
@@ -611,20 +610,22 @@ export default function App() {
   );
 
   const handleUndo = useCallback(() => {
-    if (historyPast.length === 0 || isSolving) return;
-    const previous = historyPast[historyPast.length - 1];
-    setHistoryPast((p) => p.slice(0, -1));
-    setHistoryFuture((f) => [latestStatesRef.current, ...f.slice(0, MAX_UNDO_HISTORY - 1)]);
-    restoreHistoryState(previous);
-  }, [historyPast, isSolving, restoreHistoryState]);
+    if (isSolving) return;
+    const step = undoStep(historyPast, historyFuture, latestStatesRef.current, MAX_UNDO_HISTORY);
+    if (!step) return;
+    setHistoryPast(step.past);
+    setHistoryFuture(step.future);
+    restoreHistoryState(step.restored);
+  }, [historyPast, historyFuture, isSolving, restoreHistoryState]);
 
   const handleRedo = useCallback(() => {
-    if (historyFuture.length === 0 || isSolving) return;
-    const next = historyFuture[0];
-    setHistoryFuture((f) => f.slice(1));
-    setHistoryPast((p) => [...p.slice(-(MAX_UNDO_HISTORY - 1)), latestStatesRef.current]);
-    restoreHistoryState(next);
-  }, [historyFuture, isSolving, restoreHistoryState]);
+    if (isSolving) return;
+    const step = redoStep(historyPast, historyFuture, latestStatesRef.current, MAX_UNDO_HISTORY);
+    if (!step) return;
+    setHistoryPast(step.past);
+    setHistoryFuture(step.future);
+    restoreHistoryState(step.restored);
+  }, [historyPast, historyFuture, isSolving, restoreHistoryState]);
 
   /** Translates (mm) and/or rotates (degrees, CCW) the selected unlocked piece by a small step. */
   const nudgeSelected = useCallback(
@@ -912,12 +913,12 @@ export default function App() {
       if (isSolvingRef.current) return;
       // Commit any typed inspector edit first: if it moves a piece, the report (and its
       // witness points) no longer describes the layout and the snap must wait for re-validation.
-      const revBeforeFlush = layoutRevisionRef.current;
-      flushPendingInspectorEditRef.current?.();
-      if (
-        layoutRevisionRef.current !== revBeforeFlush ||
-        validatedRevisionRef.current !== revBeforeFlush
-      ) {
+      const reportCurrent = isReportCurrentAfterFlush(
+        flushPendingInspectorEditRef.current,
+        () => layoutRevisionRef.current,
+        () => validatedRevisionRef.current
+      );
+      if (!reportCurrent) {
         setErrorBanner("Layout changed since this report; wait for re-validation");
         return;
       }
