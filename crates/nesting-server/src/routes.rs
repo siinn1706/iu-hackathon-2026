@@ -22,7 +22,7 @@ use nesting_core::model::{
 };
 use nesting_core::solver::solve_with_callback;
 use serde::{Deserialize, Serialize};
-use tokio::sync::mpsc;
+use tokio::sync::{mpsc, watch, OwnedSemaphorePermit};
 use tokio_stream::wrappers::ReceiverStream;
 use tokio_stream::Stream;
 use tower_http::cors::{AllowOrigin, CorsLayer};
@@ -41,6 +41,9 @@ const VALIDATE_PERMIT_WAIT: Duration = Duration::from_secs(2);
 const VALIDATE_TIMEOUT: Duration = Duration::from_secs(5);
 /// Grace period for delivering the terminal SSE frame to a slow (e.g. throttled) client.
 const TERMINAL_FLUSH_TIMEOUT: Duration = Duration::from_secs(15);
+/// Extra wait for the solver permit after the previous job was cancelled (and already awaited
+/// for up to 5 s); a run still holding it past this is wedged, and the new request is refused.
+const SOLVER_PERMIT_WAIT: Duration = Duration::from_secs(2);
 const BENCH_WALL_LIMIT: Duration = Duration::from_secs(360);
 const SOLVE_CHANNEL_CAPACITY: usize = 32;
 const BENCH_CHANNEL_CAPACITY: usize = 64;
@@ -457,6 +460,10 @@ async fn api_solve(
     };
 
     let (job_id, cancel, done_tx) = state.start_new_job("solve").await;
+    let (permit, done_tx) = match acquire_solver_permit(&state, job_id, done_tx).await {
+        Ok(acquired) => acquired,
+        Err(resp) => return resp,
+    };
     let (tx, rx) = mpsc::channel::<Result<Event, Infallible>>(SOLVE_CHANNEL_CAPACITY);
 
     // Heartbeat task every 250ms while solver runs
@@ -492,6 +499,7 @@ async fn api_solve(
         let tx_prog = tx_worker.clone();
 
         let solve_res = tokio::task::spawn_blocking(move || {
+            let _permit = permit;
             let mut last_emit = Instant::now() - Duration::from_secs(10);
             let mut last_sets: u32 = 0;
 
@@ -551,6 +559,25 @@ async fn api_solve(
     Sse::new(stream)
         .keep_alive(KeepAlive::new().interval(Duration::from_secs(10)))
         .into_response()
+}
+
+/// Takes the solver permit for a freshly started job, or releases the job slot and returns the
+/// 503 response when the previous run never let go of it.
+async fn acquire_solver_permit(
+    state: &AppState,
+    job_id: u64,
+    done_tx: watch::Sender<bool>,
+) -> Result<(OwnedSemaphorePermit, watch::Sender<bool>), Response> {
+    match tokio::time::timeout(SOLVER_PERMIT_WAIT, state.solver_permit.clone().acquire_owned()).await {
+        Ok(Ok(permit)) => Ok((permit, done_tx)),
+        _ => {
+            state.finish_job(job_id, done_tx).await;
+            Err(json_error(
+                StatusCode::SERVICE_UNAVAILABLE,
+                "solver busy: the previous run is still stopping, retry shortly",
+            ))
+        }
+    }
 }
 
 async fn api_solve_stop(State(state): State<Arc<AppState>>) -> Json<StopResponse> {
@@ -872,6 +899,10 @@ async fn api_bench(
     selected.truncate(req.limit);
 
     let (job_id, cancel, done_tx) = state.start_new_job("bench").await;
+    let (permit, done_tx) = match acquire_solver_permit(&state, job_id, done_tx).await {
+        Ok(acquired) => acquired,
+        Err(resp) => return resp,
+    };
     state.last_bench_job_id.store(job_id, Ordering::SeqCst);
     let (tx, rx) = mpsc::channel::<Result<Event, Infallible>>(BENCH_CHANNEL_CAPACITY);
 
@@ -884,6 +915,7 @@ async fn api_bench(
         let state_sweep = Arc::clone(&state_clone);
         let progress_tx = tx.clone();
         let sweep = tokio::task::spawn_blocking(move || {
+            let _permit = permit;
             run_bench_sweep(
                 &state_sweep,
                 job_id,
@@ -1911,6 +1943,52 @@ mod tests {
             StatusCode::NOT_FOUND
         );
         let _ = std::fs::remove_dir_all(&base);
+    }
+
+    #[tokio::test]
+    async fn test_solve_and_bench_refused_while_solver_permit_is_held() {
+        let state = test_state();
+        let app = build_router(Arc::clone(&state));
+        let solve_req = || {
+            let body = serde_json::json!({
+                "input": simple_input(),
+                "config": { "preset": BudgetPreset::Custom, "timeout_ms": 300, "seed": 42 }
+            })
+            .to_string();
+            Request::builder()
+                .method(Method::POST)
+                .uri("/api/solve")
+                .header("host", "127.0.0.1:3001")
+                .header("content-type", "application/json")
+                .header("x-nesting-studio", "1")
+                .body(Body::from(body))
+                .unwrap()
+        };
+
+        // A run that never releases the permit (a wedged solver thread) must not be overlapped.
+        let held = Arc::clone(&state.solver_permit).try_acquire_owned().expect("permit free");
+        let resp = app.clone().oneshot(solve_req()).await.unwrap();
+        assert_eq!(resp.status(), StatusCode::SERVICE_UNAVAILABLE);
+        assert_eq!(state.active_job_id().await, None, "refused solve must free the job slot");
+        if state.dataset_dir.exists() {
+            assert_eq!(post_bench(&app, 1).await.status(), StatusCode::SERVICE_UNAVAILABLE);
+            assert_eq!(state.active_job_id().await, None, "refused bench must free the job slot");
+        }
+
+        drop(held);
+        let resp = app.clone().oneshot(solve_req()).await.unwrap();
+        assert_eq!(resp.status(), StatusCode::OK);
+        let body = resp.into_body().collect().await.unwrap().to_bytes();
+        let text = String::from_utf8_lossy(&body);
+        assert_eq!(sse_frames(&text, "complete").len(), 1, "solve should complete: {text}");
+        // The permit is released once the solver thread exits.
+        let permit = tokio::time::timeout(
+            Duration::from_secs(5),
+            Arc::clone(&state.solver_permit).acquire_owned(),
+        )
+        .await
+        .expect("permit released after the solve finished");
+        drop(permit);
     }
 
     #[tokio::test]

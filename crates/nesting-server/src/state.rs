@@ -24,6 +24,10 @@ pub struct AppState {
     pub preset_bench_path: PathBuf,
     pub bench_cache_root: PathBuf,
     pub validate_semaphore: Arc<Semaphore>,
+    /// Single permit held by the blocking thread of a solve or benchmark sweep until it exits.
+    /// The solver parallelizes on rayon's global pool, so two overlapping runs would queue each
+    /// other's tasks and overrun their time budgets; a run that cannot get the permit is refused.
+    pub solver_permit: Arc<Semaphore>,
     next_job_id: AtomicU64,
     transition_lock: Mutex<()>,
     active_job: Mutex<Option<ActiveJob>>,
@@ -101,6 +105,7 @@ impl AppState {
             preset_bench_path,
             bench_cache_root,
             validate_semaphore: Arc::new(Semaphore::new(4)),
+            solver_permit: Arc::new(Semaphore::new(1)),
             next_job_id: AtomicU64::new(first_job_id),
             transition_lock: Mutex::new(()),
             active_job: Mutex::new(None),
