@@ -1728,9 +1728,19 @@ struct SeqItem {
     pref: PosePref,
 }
 
+/// Result of packing a sequence on the open strip.
+struct StripPack {
+    /// Placed instances, a prefix of the sequence (all of it unless `complete` is false).
+    placed: Vec<PlacedInstance>,
+    /// Right envelope when complete; otherwise the envelope at the abort plus the remaining
+    /// pieces' area spread over the strip height, an estimate that keeps annealing costs ordered.
+    l_used: f64,
+    complete: bool,
+}
+
 /// Places `seq` in order on the open strip `[max(delta, x_floor), strip_cap - delta] x [delta, W - delta]`
-/// inside `index` (which may already hold locked and frozen static obstacles). Returns the placed
-/// instances (in `seq` order) and their right envelope. The caller rolls `index` back.
+/// inside `index` (which may already hold locked and frozen static obstacles). Stops early once
+/// the envelope exceeds `abort_above`. The caller rolls `index` back.
 #[allow(clippy::too_many_arguments)]
 fn pack_open_strip_sequence(
     input: &InputSpec,
@@ -1741,9 +1751,10 @@ fn pack_open_strip_sequence(
     strip_cap: f64,
     envelope_floor: f64,
     x_floor: f64,
+    abort_above: f64,
     deadline: Instant,
     cancel: Option<&AtomicBool>,
-) -> Option<(Vec<PlacedInstance>, f64)> {
+) -> Option<StripPack> {
     let params = PlaceParams {
         region: Region {
             x_min: x_floor.max(delta_sheet),
@@ -1774,8 +1785,21 @@ fn pack_open_strip_sequence(
         )?;
         l_used = l_used.max(c.rx);
         placed.push(place_into(input, pre, index, item.set_id, item.piece_idx, c));
+        if l_used > abort_above && placed.len() < seq.len() {
+            let rest_area: f64 = seq[placed.len()..].iter().map(|s| pre[s.piece_idx].area).sum();
+            let height = (input.w - 2.0 * delta_sheet).max(1.0);
+            return Some(StripPack {
+                placed,
+                l_used: l_used + rest_area / height,
+                complete: false,
+            });
+        }
     }
-    Some((placed, l_used))
+    Some(StripPack {
+        placed,
+        l_used,
+        complete: true,
+    })
 }
 
 /// Continuous compaction of the mutable instances `placed` (frozen and locked obstacles are never
@@ -2221,6 +2245,11 @@ struct Stage2Ctx<'a> {
 /// re-pack only the last tiled columns (cheap, frequent), larger ones restructure more.
 const STAGE2_SUFFIX_SETS: [usize; 8] = [1, 2, 3, 4, 5, 6, 8, 10];
 
+/// A Stage 2 re-pack stops once its strip passes `L * (1 + STAGE2_ABORT_SLACK)`: the envelope
+/// never shrinks during packing, and suffix compaction recovers far less than this, so such a
+/// sequence can no longer reach the target and the rest of its pieces would be wasted work.
+const STAGE2_ABORT_SLACK: f64 = 0.01;
+
 /// One independent simulated-annealing chain: its own frozen prefix, thread-owned spatial index
 /// (frozen sets inserted as static obstacles, rolled back after every epoch), incumbent sequence
 /// and RNG.
@@ -2327,7 +2356,7 @@ fn run_stage2<F: FnMut(SolveProgress)>(
             let temperature = t0 * 0.90_f64.powi(target_epoch as i32);
             let first_epoch = target_epoch == 0;
 
-            let results: Vec<(usize, Option<(Vec<PlacedInstance>, f64)>)> = chains
+            let results: Vec<(usize, Option<(Vec<PlacedInstance>, f64, bool)>)> = chains
                 .par_iter_mut()
                 .enumerate()
                 .map(|(wid, chain)| {
@@ -2347,11 +2376,13 @@ fn run_stage2<F: FnMut(SolveProgress)>(
                         strip_cap,
                         frozen_rx,
                         floor,
+                        input.l * (1.0 + STAGE2_ABORT_SLACK),
                         deadline,
                         ctx.cancel,
                     )
-                    .map(|(mut placed, mut l_used)| {
-                        if l_used > input.l - delta
+                    .map(|StripPack { mut placed, mut l_used, complete }| {
+                        if complete
+                            && l_used > input.l - delta
                             && l_used <= input.l * 1.08
                             && !should_stop(deadline, ctx.cancel)
                         {
@@ -2366,21 +2397,22 @@ fn run_stage2<F: FnMut(SolveProgress)>(
                                 ctx.cancel,
                             );
                         }
-                        (placed, l_used.max(frozen_rx))
+                        (placed, l_used.max(frozen_rx), complete)
                     });
                     chain.index.rollback_to(chain.base_len);
-                    if let Some((placed, l_used)) = &out {
+                    if let Some((placed, l_used, _)) = &out {
                         let accept = *l_used < chain.incumbent_cost
                             || (chain.incumbent_cost.is_finite()
                                 && chain.rng.f64()
                                     < (-(*l_used - chain.incumbent_cost) / temperature.max(1e-9)).exp());
                         if accept {
-                            // Record the realized poses so accepted sequences replay them.
+                            // Record the realized poses so accepted sequences replay them; items an
+                            // aborted pack never reached keep their previous preference.
                             chain.incumbent = seq
                                 .iter()
-                                .zip(placed)
-                                .map(|(s, p)| SeqItem {
-                                    pref: PosePref::Hint(p.pose_idx),
+                                .enumerate()
+                                .map(|(i, s)| SeqItem {
+                                    pref: placed.get(i).map_or(s.pref, |p| PosePref::Hint(p.pose_idx)),
                                     ..*s
                                 })
                                 .collect();
@@ -2393,16 +2425,16 @@ fn run_stage2<F: FnMut(SolveProgress)>(
             epochs += 1;
             target_epoch += 1;
 
-            let mut ranked: Vec<(usize, Vec<PlacedInstance>, f64)> = results
+            let mut ranked: Vec<(usize, Vec<PlacedInstance>, f64, bool)> = results
                 .into_iter()
-                .filter_map(|(wid, r)| r.map(|(p, l)| (wid, p, l)))
+                .filter_map(|(wid, r)| r.map(|(p, l, complete)| (wid, p, l, complete)))
                 .collect();
             ranked.sort_by(|a, b| a.2.total_cmp(&b.2).then_with(|| a.0.cmp(&b.0)));
             let epoch_best = ranked.first().map(|r| r.2);
 
             // Promote the shortest fitting result; if verification rejects it, try the next one.
-            for (wid, placed, l_used) in ranked {
-                if l_used > input.l - delta + 1e-9 || should_stop(ctx.deadline, ctx.cancel) {
+            for (wid, placed, l_used, complete) in ranked {
+                if !complete || l_used > input.l - delta + 1e-9 || should_stop(ctx.deadline, ctx.cancel) {
                     break;
                 }
                 let mut all = chains[wid].plan.frozen.clone();
