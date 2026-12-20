@@ -93,10 +93,10 @@ Full breakdown and Registration Dossier tables are stored in [`docs/benchmark-re
 
 | Suite | Files | Valid Rate | Invalid | Mean Sets (`n`) | Total Sets | Mean Util % | Median Util % | Mean WA (mm²) | p50 | p95 | Max |
 |---|---:|---:|---:|---:|---:|---:|---:|---:|---:|---:|---:|
-| **Full Corpus (`250 ms/file`, `seed=42`)** | 1,000 | **100.00%** (1000/1000) | **0** | 16.41 | 16,405 | **70.55%** | 70.38% | 2,650,612.3 | 192 ms | 205 ms | 247 ms |
-| **Stratified `Fast5s` (`50 files`, `stride=20`)** | 50 | **100.00%** (50/50) | **0** | 15.84 | 792 | **72.03%** | 71.63% | 2,517,084.6 | 2,438 ms | 3,625 ms | 4,426 ms |
+| **Full Corpus (`250 ms/file`, `seed=42`)** | 1,000 | **100.00%** (1000/1000) | **0** | 16.40 | 16,395 | **70.51%** | 70.36% | 2,654,322.0 | 193 ms | 205 ms | 248 ms |
+| **Stratified `Fast5s` (`50 files`, `stride=20`)** | 50 | **100.00%** (50/50) | **0** | 15.84 | 792 | **72.03%** | 71.63% | 2,517,084.6 | 2,171 ms | 3,221 ms | 4,427 ms |
 
-At `250 ms/file`, **0** feasible files end with zero complete sets and the slowest file finishes in `247 ms`; `scripts/export-b3-b5-report.ps1` fails the run if either gate (`0` zero-set files, `max_ms <= 400 ms`) is breached. Top instances reach **84.81% utilization** (`set_000957.json`, 28/33 sets, 15 piece types / 35 pcs per set, `0` violations).
+At `250 ms/file`, **0** feasible files end with zero complete sets and the slowest file finishes in `248 ms`; `scripts/export-b3-b5-report.ps1` fails the run if either gate (`0` zero-set files, `max_ms <= 400 ms`) is breached. Top instances reach **84.81% utilization** (`set_000957.json`, 28/33 sets, 15 piece types / 35 pcs per set, `0` violations).
 
 ---
 

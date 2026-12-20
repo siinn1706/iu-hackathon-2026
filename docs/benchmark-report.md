@@ -1,6 +1,6 @@
 # IT Hackathon 2026 — Benchmark Report & Registration Dossier (Sections B3 & B5)
 
-Generated automatically from verified release execution receipts (`nesting-cli bench`, exact IEEE-754 post-serialization validation gate) on **2026-12-20 07:15:07 UTC**.
+Generated automatically from verified release execution receipts (`nesting-cli bench`, exact IEEE-754 post-serialization validation gate) on **2026-12-20 12:35:45 UTC**.
 
 ---
 
@@ -30,19 +30,19 @@ All files in `miqua2308/ITHackathon/train` (`set_000000.json`..`set_000999.json`
 
 | Benchmark Suite | Files | Valid Rate | Invalid Count | Mean Sets (`n`) | Total Sets | Mean Util % | Median Util % | Mean WA (mm²) | p50 Time | p95 Time | Max Time |
 |---|---:|---:|---:|---:|---:|---:|---:|---:|---:|---:|---:|
-| **Full Corpus (`250 ms/file`, `seed=42`)** | 1000 | **100.00%** (1000/1000) | **0** | 16.4 | 16405 | **70.55%** | 70.38% | 2650612.3 | 192 ms | 205 ms | 247 ms |
-| **Stratified `Fast5s` (`50 files`, `stride=20`, `seed=42`)** | 50 | **100.00%** (50/50) | **0** | 15.84 | 792 | **72.03%** | 71.63% | 2517084.6 | 2438 ms | 3625 ms | 4426 ms |
+| **Full Corpus (`250 ms/file`, `seed=42`)** | 1000 | **100.00%** (1000/1000) | **0** | 16.4 | 16395 | **70.51%** | 70.36% | 2654322 | 193 ms | 205 ms | 248 ms |
+| **Stratified `Fast5s` (`50 files`, `stride=20`, `seed=42`)** | 50 | **100.00%** (50/50) | **0** | 15.84 | 792 | **72.03%** | 71.63% | 2517084.6 | 2171 ms | 3221 ms | 4427 ms |
 
 - Preset artifact `docs/bench-1000.json` size: **244.6 KB** (compact scalar records served live by `GET /api/bench/preset`).
-- Competition timeout cap (`120,000 ms`): **0 breaches** (`max_ms = 4426 ms` under `Fast5s` and `247 ms` under full 1,000-file sweep).
+- Competition timeout cap (`120,000 ms`): **0 breaches** (`max_ms = 4427 ms` under `Fast5s` and `248 ms` under full 1,000-file sweep).
 
 ### Sample Top-5 Utilization Instances (Full 1,000-File Run @ 250 ms)
 
 | File | Complexity | Sets (`n / n_max`) | Utilization | Wasted Area (mm²) | Runtime | Checker |
 |---|---|---:|---:|---:|---:|---|
-| `set_000957.json` | 15 types / 35 pcs | 28 / 33 | 84.81% | 1366687 | 162 ms | VALID |
-| `set_000895.json` | 13 types / 26 pcs | 36 / 42 | 84.2% | 1422037 | 164 ms | VALID |
-| `set_000409.json` | 10 types / 25 pcs | 37 / 44 | 83.42% | 1491918 | 176 ms | VALID |
+| `set_000957.json` | 15 types / 35 pcs | 28 / 33 | 84.81% | 1366687 | 165 ms | VALID |
+| `set_000895.json` | 13 types / 26 pcs | 36 / 42 | 84.2% | 1422037 | 157 ms | VALID |
+| `set_000409.json` | 10 types / 25 pcs | 37 / 44 | 83.42% | 1491918 | 175 ms | VALID |
 | `set_000295.json` | 12 types / 33 pcs | 30 / 36 | 82.61% | 1564988 | 180 ms | VALID |
 | `set_000707.json` | 10 types / 22 pcs | 33 / 40 | 82.02% | 1618509 | 191 ms | VALID |
 
@@ -50,11 +50,11 @@ All files in `miqua2308/ITHackathon/train` (`set_000000.json`..`set_000999.json`
 
 | File | Complexity | Sets (`n / n_max`) | Utilization | Wasted Area (mm²) | Runtime | Checker |
 |---|---|---:|---:|---:|---:|---|
-| `set_000499.json` | 15 types / 30 pcs | 5 / 8 | 59.2% | 3671779 | 204 ms | VALID |
-| `set_000083.json` | 15 types / 40 pcs | 6 / 10 | 58.97% | 3692746 | 205 ms | VALID |
-| `set_000612.json` | 11 types / 26 pcs | 7 / 11 | 58.64% | 3722360 | 206 ms | VALID |
-| `set_000685.json` | 12 types / 27 pcs | 6 / 10 | 58.04% | 3776379 | 207 ms | VALID |
-| `set_000536.json` | 15 types / 37 pcs | 4 / 6 | 57.37% | 3836425 | 202 ms | VALID |
+| `set_000563.json` | 11 types / 31 pcs | 4 / 6 | 60.01% | 3599160 | 204 ms | VALID |
+| `set_000223.json` | 13 types / 28 pcs | 7 / 11 | 59.63% | 3633405 | 199 ms | VALID |
+| `set_000499.json` | 15 types / 30 pcs | 5 / 8 | 59.2% | 3671779 | 206 ms | VALID |
+| `set_000083.json` | 15 types / 40 pcs | 6 / 10 | 58.97% | 3692746 | 208 ms | VALID |
+| `set_000536.json` | 15 types / 37 pcs | 4 / 6 | 57.37% | 3836425 | 198 ms | VALID |
 
 ---
 
