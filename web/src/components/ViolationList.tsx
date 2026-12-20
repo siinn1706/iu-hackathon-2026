@@ -1,20 +1,50 @@
-import React from "react";
-import { AlertTriangle, CheckCircle2, Crosshair } from "lucide-react";
-import type { Point2D, ValidationReport } from "../types/nesting";
+import React, { useMemo } from "react";
+import { AlertTriangle, CheckCircle2, Crosshair, Magnet } from "lucide-react";
+import type {
+  EditorPlacementState,
+  InputSpec,
+  ValidationReport,
+  Violation,
+} from "../types/nesting";
+import { planViolationSnap, SNAP_TARGET_CLEARANCE_MM } from "../lib/violation-snap";
 
 interface ViolationListProps {
   report: ValidationReport | null;
-  isValidating?: boolean;
+  input: InputSpec;
+  states: EditorPlacementState[];
+  isSolving: boolean;
+  isValidating: boolean;
   errorBanner?: string | null;
-  onFocusPoint: (pt: Point2D) => void;
+  validationError?: string | null;
+  onFocusViolation: (v: Violation) => void;
+  onSnapViolation: (v: Violation) => void;
 }
+
+const KIND_BADGE: Partial<Record<Violation["kind"], string>> = {
+  ForbiddenZoneViolation: "bg-red-500/20 text-red-300 border-red-500/40",
+  AngleConstraintViolation: "bg-fuchsia-500/20 text-fuchsia-300 border-fuchsia-500/40",
+  RigidFitError: "bg-fuchsia-500/20 text-fuchsia-300 border-fuchsia-500/40",
+};
 
 export const ViolationList: React.FC<ViolationListProps> = ({
   report,
-  isValidating = false,
+  input,
+  states,
+  isSolving,
+  isValidating,
   errorBanner,
-  onFocusPoint,
+  validationError,
+  onFocusViolation,
+  onSnapViolation,
 }) => {
+  const busy = isValidating || isSolving;
+
+  // Snap plans are only meaningful while the report matches the current layout revision.
+  const snapPlans = useMemo(() => {
+    if (!report || report.valid || busy) return null;
+    return report.violations.map((v) => planViolationSnap(v, input, states));
+  }, [busy, input, report, states]);
+
   return (
     <div className="flex flex-col flex-1 min-h-0 p-4 gap-3 overflow-y-auto">
       <div className="flex items-center justify-between">
@@ -25,13 +55,28 @@ export const ViolationList: React.FC<ViolationListProps> = ({
       </div>
 
       {errorBanner && (
-        <div className="p-2.5 rounded-md bg-rose-950/80 border border-rose-500/60 text-xs text-rose-200">
+        <div
+          role="alert"
+          className="p-2.5 rounded-md bg-rose-950/80 border border-rose-500/60 text-xs text-rose-200"
+        >
           {errorBanner}
         </div>
       )}
 
+      {validationError && (
+        <div
+          role="status"
+          className="p-2.5 rounded-md bg-amber-950/70 border border-amber-500/60 text-xs text-amber-200"
+        >
+          Checker unavailable for the current revision: {validationError}
+        </div>
+      )}
+
       {isValidating ? (
-        <div className="p-3 rounded-md bg-slate-900 border border-slate-700 text-xs text-cyan-300">
+        <div
+          role="status"
+          className="p-3 rounded-md bg-slate-900 border border-slate-700 text-xs text-cyan-300"
+        >
           Validating exact geometry via Rust kernel...
         </div>
       ) : report ? (
@@ -59,32 +104,61 @@ export const ViolationList: React.FC<ViolationListProps> = ({
               </span>
             </div>
 
-            <div className="space-y-1.5">
-              {report.violations.map((v, idx) => (
-                <button
-                  key={idx}
-                  type="button"
-                  onClick={() => {
-                    if (v.witness_a) onFocusPoint(v.witness_a);
-                  }}
-                  disabled={!v.witness_a}
-                  className="w-full text-left p-2.5 rounded-md bg-slate-900/90 hover:bg-slate-800 border border-slate-800 hover:border-rose-500/50 transition disabled:hover:bg-slate-900/90"
-                >
-                  <div className="flex items-center justify-between gap-2 mb-1">
-                    <span className="text-[10px] font-semibold uppercase px-1.5 py-0.5 rounded bg-rose-500/20 text-rose-300 border border-rose-500/30">
-                      {v.kind}
-                    </span>
-                    {v.witness_a && (
-                      <span className="inline-flex items-center gap-1 text-[10px] text-cyan-400">
-                        <Crosshair className="w-3 h-3" />
-                        Focus
+            <ul className="space-y-1.5">
+              {report.violations.map((v, idx) => {
+                const plan = snapPlans?.[idx] ?? null;
+                const canSnap = !busy && plan !== null && plan.ok;
+                const snapTitle = busy
+                  ? "Wait for validation to finish"
+                  : plan && !plan.ok
+                    ? plan.reason
+                    : `Move the unlocked piece to ${SNAP_TARGET_CLEARANCE_MM} mm clearance / inside the sheet`;
+                const canFocus = !busy && (v.witness_a !== null || v.placement_index_a !== null);
+                const showSnap = v.kind === "ClearanceViolation" || v.kind === "OutOfBounds";
+                return (
+                  <li
+                    key={idx}
+                    className="p-2.5 rounded-md bg-slate-900/90 border border-slate-800"
+                  >
+                    <div className="flex items-center justify-between gap-2 mb-1">
+                      <span
+                        className={`text-[10px] font-semibold uppercase px-1.5 py-0.5 rounded border ${
+                          KIND_BADGE[v.kind] ?? "bg-rose-500/20 text-rose-300 border-rose-500/30"
+                        }`}
+                      >
+                        {v.kind}
                       </span>
-                    )}
-                  </div>
-                  <div className="text-xs text-slate-300 leading-snug">{v.message}</div>
-                </button>
-              ))}
-            </div>
+                      <div className="flex items-center gap-1">
+                        <button
+                          type="button"
+                          disabled={!canFocus}
+                          onClick={() => onFocusViolation(v)}
+                          className="inline-flex items-center gap-1 px-1.5 py-0.5 rounded text-[10px] text-cyan-300 hover:bg-slate-800 disabled:opacity-40 disabled:hover:bg-transparent"
+                          aria-label={`Focus ${v.kind} ${idx + 1}`}
+                        >
+                          <Crosshair className="w-3 h-3" />
+                          Focus
+                        </button>
+                        {showSnap && (
+                          <button
+                            type="button"
+                            disabled={!canSnap}
+                            onClick={() => onSnapViolation(v)}
+                            title={snapTitle}
+                            className="inline-flex items-center gap-1 px-1.5 py-0.5 rounded text-[10px] text-amber-300 hover:bg-slate-800 disabled:opacity-40 disabled:hover:bg-transparent"
+                            aria-label={`Snap ${v.kind} ${idx + 1}: ${snapTitle}`}
+                          >
+                            <Magnet className="w-3 h-3" />
+                            Snap
+                          </button>
+                        )}
+                      </div>
+                    </div>
+                    <div className="text-xs text-slate-300 leading-snug">{v.message}</div>
+                  </li>
+                );
+              })}
+            </ul>
           </div>
         )
       ) : (

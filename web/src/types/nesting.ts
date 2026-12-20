@@ -1,10 +1,15 @@
 export type Point2D = [number, number];
 
+/** Inclusive `[lo_deg, hi_deg]` rotation window; `hi < lo` wraps through 0° (e.g. `[357, 3]`). */
+export type AngleWindowDeg = [number, number];
+
 export interface PolygonPieceDef {
   id: string;
   quantity: number;
   vertices: Point2D[];
   radius?: undefined;
+  /** Optional grainline rotation windows (1..=16). Ignored by the checker for circles. */
+  allowed_angles_deg?: AngleWindowDeg[];
 }
 
 export interface CirclePieceDef {
@@ -12,14 +17,32 @@ export interface CirclePieceDef {
   quantity: number;
   radius: number;
   vertices?: undefined;
+  allowed_angles_deg?: AngleWindowDeg[];
 }
 
 export type PieceDef = PolygonPieceDef | CirclePieceDef;
+
+export interface PolygonObstacleZone {
+  vertices: Point2D[];
+  center?: undefined;
+  radius?: undefined;
+}
+
+export interface CircleObstacleZone {
+  center: Point2D;
+  radius: number;
+  vertices?: undefined;
+}
+
+/** Fabric defect / forbidden region: exactly one of polygon `vertices` or `center` + `radius`. */
+export type ObstacleZone = PolygonObstacleZone | CircleObstacleZone;
 
 export interface InputSpec {
   L: number;
   W: number;
   pieces: PieceDef[];
+  /** Optional forbidden zones (at most 64) every placed piece must clear. */
+  forbidden_zones?: ObstacleZone[];
 }
 
 export interface PolygonPlacement {
@@ -58,7 +81,9 @@ export type ViolationKind =
   | "IncompleteSet"
   | "RigidFitError"
   | "OutOfBounds"
-  | "ClearanceViolation";
+  | "ClearanceViolation"
+  | "ForbiddenZoneViolation"
+  | "AngleConstraintViolation";
 
 export interface Violation {
   kind: ViolationKind;
@@ -183,10 +208,37 @@ export interface BenchSummary {
   seed: number;
   timeout_ms: number;
   records: BenchFileRecord[];
+  /** Server bench job that produced (and cached) these records, when known. */
+  job_id?: number;
+}
+
+export interface BenchProgressEvent {
+  index: number;
+  total: number;
+  record: BenchFileRecord;
+  job_id?: number;
+}
+
+/**
+ * Identifies a benchmark row opened in the CAD Studio. `jobId` is set only for live
+ * sweeps whose per-file results are cached by the running server; `null` means no
+ * server-side cache can be trusted and the file must be re-solved.
+ */
+export interface BenchOpenContext {
+  fileName: string;
+  jobId: number | null;
+  /** Seed of the benchmark run the row came from, when known. */
+  seed: number | null;
+  /** Per-file time budget (ms) of the benchmark run the row came from, when known. */
+  timeoutMs: number | null;
 }
 
 export function isCirclePiece(piece: PieceDef): piece is CirclePieceDef {
   return typeof piece.radius === "number";
+}
+
+export function isCircleZone(zone: ObstacleZone): zone is CircleObstacleZone {
+  return Array.isArray(zone.center);
 }
 
 export function isCirclePlacement(placement: Placement): placement is CirclePlacement {

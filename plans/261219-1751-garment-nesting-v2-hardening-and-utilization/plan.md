@@ -1,7 +1,7 @@
 ---
 title: "Garment Nesting Studio v2 — Zero-Starvation Utilization Boost, Checker Soundness & Full-Stack Hardening"
 description: "Eliminate all 44/1,000 zero-set solver starvations and timeout overruns, close 21 verified --ultra review defects across Rust/Server/React/Scripts, and boost 1,000-file fabric utilization via Y-band contact slicing, L-shaped top-band super-block completion, and stateful SA/LNS."
-status: pending
+status: completed
 priority: P1
 effort: 14h
 branch: main
@@ -36,11 +36,11 @@ Remediate all 21 confirmed codebase defects and implement all 9 high-leverage al
 
 | Phase | Name | Effort | Status |
 |-------|------|--------|--------|
-| 1 | [Checker, Geometry Soundness & Điều 9 Schema](./phase-01-checker-geometry-and-dieu9-schema.md) | 2.5h | Pending |
-| 2 | [Zero-Starvation Solver, Y-Band Contact & L-Shaped Tiling](./phase-02-solver-zero-starvation-yband-and-tiling.md) | 4.5h | Pending |
-| 3 | [CLI Wall-Clock Budget & Loopback SSE Server Resilience](./phase-03-cli-budget-and-server-sse-resilience.md) | 2.5h | Pending |
-| 4 | [CAD Studio State Integrity, Precision HITL & WCAG A11y](./phase-04-cad-studio-hitl-precision-and-a11y.md) | 3h | Pending |
-| 5 | [SPDX/Cargo Scope Audit & 1,000-File Benchmark Gate](./phase-05-spdx-audit-and-1000-file-benchmark-gate.md) | 1.5h | Pending |
+| 1 | [Checker, Geometry Soundness & Điều 9 Schema](./phase-01-checker-geometry-and-dieu9-schema.md) | 2.5h | Completed |
+| 2 | [Zero-Starvation Solver, Y-Band Contact & L-Shaped Tiling](./phase-02-solver-zero-starvation-yband-and-tiling.md) | 4.5h | Completed |
+| 3 | [CLI Wall-Clock Budget & Loopback SSE Server Resilience](./phase-03-cli-budget-and-server-sse-resilience.md) | 2.5h | Completed |
+| 4 | [CAD Studio State Integrity, Precision HITL & WCAG A11y](./phase-04-cad-studio-hitl-precision-and-a11y.md) | 3h | Completed |
+| 5 | [SPDX/Cargo Scope Audit & 1,000-File Benchmark Gate](./phase-05-spdx-audit-and-1000-file-benchmark-gate.md) | 1.5h | Completed |
 
 ## Acceptance Criteria
 

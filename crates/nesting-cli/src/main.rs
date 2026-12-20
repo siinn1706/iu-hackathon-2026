@@ -1,12 +1,14 @@
-use std::fs;
-use std::io::Write;
-use std::path::PathBuf;
+use std::fs::{self, File};
+use std::io::{self, BufWriter, Write};
+use std::path::{Path, PathBuf};
 use std::process::ExitCode;
+use std::time::Instant;
 
 use clap::{Parser, Subcommand, ValueEnum};
 use nesting_core::checker::{validate_exact, validate_input_spec};
 use nesting_core::model::{
-    BenchFileRecord, BenchSummary, BudgetPreset, InputSpec, OutputSpec, PieceShape, SolverConfig,
+    safe_sheet_area, BenchFileRecord, BenchSummary, BudgetPreset, InputSpec, OutputSpec,
+    PieceShape, SolverConfig,
 };
 use nesting_core::solver::solve_with_callback;
 
@@ -102,14 +104,90 @@ enum Commands {
     },
 }
 
-fn read_input(path: &PathBuf) -> Result<InputSpec, String> {
+fn read_input(path: &Path) -> Result<InputSpec, String> {
     let text = fs::read_to_string(path)
         .map_err(|e| format!("failed to read '{}': {e}", path.display()))?;
     serde_json::from_str(&text)
         .map_err(|e| format!("failed to parse input JSON '{}': {e}", path.display()))
 }
 
-fn ensure_parent_dir(path: &PathBuf) -> Result<(), String> {
+/// Wall-clock slack reserved for output serialization and process teardown.
+fn io_slack_ms(budget_ms: u64) -> u64 {
+    if budget_ms >= 1_000 {
+        150
+    } else {
+        15
+    }
+}
+
+/// Solver budget left after the time already spent on input I/O and the reserved
+/// output slack, so the whole process stays inside the requested wall-clock budget.
+fn solver_budget_ms(budget_ms: u64, spent_ms: u64) -> u64 {
+    budget_ms
+        .saturating_sub(spent_ms.saturating_add(io_slack_ms(budget_ms)))
+        .max(10)
+}
+
+fn elapsed_ms(since: Instant) -> u64 {
+    u64::try_from(since.elapsed().as_millis()).unwrap_or(u64::MAX)
+}
+
+/// Sorted regular files named `set_*.json` in `dir` (directories and other
+/// non-file entries are skipped even when their names match).
+fn list_set_files(dir: &Path) -> io::Result<Vec<PathBuf>> {
+    let mut files: Vec<PathBuf> = fs::read_dir(dir)?
+        .filter_map(|e| e.ok())
+        .filter(|de| de.file_type().is_ok_and(|ft| ft.is_file()))
+        .map(|de| de.path())
+        .filter(|p| {
+            p.file_name()
+                .and_then(|n| n.to_str())
+                .is_some_and(|s| s.starts_with("set_") && s.ends_with(".json"))
+        })
+        .collect();
+    files.sort();
+    Ok(files)
+}
+
+/// Create `path` and stream content into it through a `BufWriter`, surfacing
+/// every write and the final flush error.
+fn write_buffered<F>(path: &Path, write: F) -> io::Result<()>
+where
+    F: FnOnce(&mut BufWriter<File>) -> io::Result<()>,
+{
+    let mut w = BufWriter::new(File::create(path)?);
+    write(&mut w)?;
+    w.flush()
+}
+
+fn write_bench_csv(path: &Path, records: &[BenchFileRecord]) -> io::Result<()> {
+    write_buffered(path, |w| {
+        writeln!(
+            w,
+            "file_name,piece_types,pieces_per_set,max_vertices,set_area_mm2,n_max,complete_sets,wasted_area_mm2,utilization_pct,elapsed_ms,valid"
+        )?;
+        for r in records {
+            writeln!(
+                w,
+                "{},{},{},{},{:.2},{},{},{:.2},{:.4},{},{}",
+                r.file_name,
+                r.piece_types,
+                r.pieces_per_set,
+                r.max_vertices,
+                r.set_area_mm2,
+                r.n_max,
+                r.complete_sets,
+                r.wasted_area_mm2,
+                r.utilization_pct,
+                r.elapsed_ms,
+                r.valid
+            )?;
+        }
+        Ok(())
+    })
+}
+
+fn ensure_parent_dir(path: &Path) -> Result<(), String> {
     if let Some(parent) = path.parent() {
         if !parent.as_os_str().is_empty() {
             fs::create_dir_all(parent)
@@ -130,6 +208,7 @@ fn main() -> ExitCode {
             seed,
             no_early_stop,
         } => {
+            let wall_start = Instant::now();
             let spec = match read_input(&input) {
                 Ok(s) => s,
                 Err(e) => {
@@ -137,13 +216,17 @@ fn main() -> ExitCode {
                     return ExitCode::from(1);
                 }
             };
+            let budget_preset: BudgetPreset = if timeout_ms.is_some() {
+                BudgetPreset::Custom
+            } else {
+                preset.into()
+            };
+            let budget_ms = timeout_ms
+                .unwrap_or_else(|| budget_preset.default_timeout_ms())
+                .clamp(10, 115_000);
             let cfg = SolverConfig {
-                preset: if timeout_ms.is_some() {
-                    BudgetPreset::Custom
-                } else {
-                    preset.into()
-                },
-                timeout_ms,
+                preset: budget_preset,
+                timeout_ms: Some(solver_budget_ms(budget_ms, elapsed_ms(wall_start))),
                 seed,
                 early_stop: !no_early_stop,
                 locked_placements: Vec::new(),
@@ -169,25 +252,23 @@ fn main() -> ExitCode {
                 eprintln!("ERROR: {e}");
                 return ExitCode::from(1);
             }
-            let json = match serde_json::to_string_pretty(&outcome.output) {
-                Ok(j) => j,
-                Err(e) => {
-                    eprintln!("ERROR: failed to serialize output: {e}");
-                    return ExitCode::from(1);
-                }
-            };
-            if let Err(e) = fs::write(&output, json) {
+            // Compact streaming write: pretty-printing dense layouts costs seconds and
+            // hundreds of MB, which would breach the wall-clock budget.
+            if let Err(e) = write_buffered(&output, |w| {
+                serde_json::to_writer(&mut *w, &outcome.output).map_err(io::Error::from)
+            }) {
                 eprintln!("ERROR: failed to write '{}': {e}", output.display());
                 return ExitCode::from(1);
             }
             println!(
-                "VALID: {} | complete_sets: {} | n_max: {} | wasted_area_mm2: {:.2} | utilization_pct: {:.2}% | elapsed_ms: {}",
+                "VALID: {} | complete_sets: {} | n_max: {} | wasted_area_mm2: {:.2} | utilization_pct: {:.2}% | elapsed_ms: {} | wall_ms: {}",
                 outcome.report.valid,
                 outcome.report.complete_sets,
                 outcome.report.n_max,
                 outcome.report.wasted_area_mm2,
                 outcome.report.utilization_pct,
-                outcome.elapsed_ms
+                outcome.elapsed_ms,
+                elapsed_ms(wall_start)
             );
             if outcome.report.valid {
                 ExitCode::SUCCESS
@@ -237,22 +318,13 @@ fn main() -> ExitCode {
             }
         }
         Commands::ValidateDataset { dir } => {
-            let entries = match fs::read_dir(&dir) {
-                Ok(e) => e,
+            let files = match list_set_files(&dir) {
+                Ok(f) => f,
                 Err(e) => {
                     eprintln!("ERROR: failed to read directory '{}': {e}", dir.display());
                     return ExitCode::from(1);
                 }
             };
-            let mut files: Vec<PathBuf> = entries
-                .filter_map(|e| e.ok().map(|de| de.path()))
-                .filter(|p| {
-                    p.file_name()
-                        .and_then(|n| n.to_str())
-                        .map_or(false, |s| s.starts_with("set_") && s.ends_with(".json"))
-                })
-                .collect();
-            files.sort();
             let total = files.len();
             let mut valid_count = 0usize;
             let mut errors = 0usize;
@@ -300,22 +372,13 @@ fn main() -> ExitCode {
                 })
                 .clamp(10, 115_000);
 
-            let entries = match fs::read_dir(&dir) {
-                Ok(e) => e,
+            let files = match list_set_files(&dir) {
+                Ok(f) => f,
                 Err(e) => {
                     eprintln!("ERROR: failed to read directory '{}': {e}", dir.display());
                     return ExitCode::from(1);
                 }
             };
-            let mut files: Vec<PathBuf> = entries
-                .filter_map(|e| e.ok().map(|de| de.path()))
-                .filter(|p| {
-                    p.file_name()
-                        .and_then(|n| n.to_str())
-                        .map_or(false, |s| s.starts_with("set_") && s.ends_with(".json"))
-                })
-                .collect();
-            files.sort();
 
             let mut selected: Vec<PathBuf> = files.into_iter().step_by(stride).collect();
             if let Some(lim) = limit {
@@ -325,14 +388,6 @@ fn main() -> ExitCode {
                 eprintln!("ERROR: no matching set_*.json files found in '{}'", dir.display());
                 return ExitCode::from(1);
             }
-
-            let cfg = SolverConfig {
-                preset: effective_preset,
-                timeout_ms: Some(effective_timeout_ms),
-                seed,
-                early_stop: true,
-                locked_placements: Vec::new(),
-            };
 
             let total_files = selected.len();
             let mut records = Vec::with_capacity(total_files);
@@ -344,6 +399,7 @@ fn main() -> ExitCode {
                     .unwrap_or("unknown.json")
                     .to_string();
 
+                let wall_start = Instant::now();
                 let spec = match read_input(path) {
                     Ok(s) => s,
                     Err(e) => {
@@ -358,15 +414,28 @@ fn main() -> ExitCode {
                             complete_sets: 0,
                             wasted_area_mm2: 0.0,
                             utilization_pct: 0.0,
-                            elapsed_ms: 0,
+                            elapsed_ms: elapsed_ms(wall_start),
                             valid: false,
                         });
                         continue;
                     }
                 };
+                let cfg = SolverConfig {
+                    preset: effective_preset,
+                    timeout_ms: Some(solver_budget_ms(
+                        effective_timeout_ms,
+                        elapsed_ms(wall_start),
+                    )),
+                    seed,
+                    early_stop: true,
+                    locked_placements: Vec::new(),
+                };
 
                 let piece_types = spec.pieces.len();
-                let pieces_per_set: u32 = spec.pieces.iter().map(|p| p.quantity).sum();
+                let pieces_per_set: u32 = spec
+                    .pieces
+                    .iter()
+                    .fold(0u32, |acc, p| acc.saturating_add(p.quantity));
                 let max_vertices = spec
                     .pieces
                     .iter()
@@ -390,18 +459,20 @@ fn main() -> ExitCode {
                             set_area_mm2: 0.0,
                             n_max: 0,
                             complete_sets: 0,
-                            wasted_area_mm2: spec.l * spec.w,
+                            wasted_area_mm2: safe_sheet_area(spec.l, spec.w),
                             utilization_pct: 0.0,
-                            elapsed_ms: 0,
+                            elapsed_ms: elapsed_ms(wall_start),
                             valid: false,
                         });
                         continue;
                     }
                 };
 
-                // Mandatory post-12-decimal JSON serialization round-trip exact validation gate
-                let rt_report = serde_json::to_string(&outcome.output)
-                    .ok()
+                // Mandatory post-12-decimal JSON serialization round-trip exact validation gate.
+                // Wall time covers read, solve and output serialization (not the bench-only check).
+                let serialized = serde_json::to_string(&outcome.output).ok();
+                let wall_ms = elapsed_ms(wall_start);
+                let rt_report = serialized
                     .and_then(|s| serde_json::from_str::<OutputSpec>(&s).ok())
                     .map(|parsed| validate_exact(&spec, &parsed));
 
@@ -415,12 +486,12 @@ fn main() -> ExitCode {
                             rep.wasted_area_mm2,
                             rep.utilization_pct,
                         ),
-                        None => (false, 0, 0, 0.0, spec.l * spec.w, 0.0),
+                        None => (false, 0, 0, 0.0, safe_sheet_area(spec.l, spec.w), 0.0),
                     };
 
-                if !valid || outcome.elapsed_ms > 120_000 {
+                if !valid || wall_ms > 120_000 {
                     eprintln!(
-                        "FAIL {file_name}: valid={valid}, elapsed_ms={}",
+                        "FAIL {file_name}: valid={valid}, elapsed_ms={wall_ms} (solver {} ms)",
                         outcome.elapsed_ms
                     );
                 }
@@ -435,7 +506,7 @@ fn main() -> ExitCode {
                     complete_sets,
                     wasted_area_mm2,
                     utilization_pct,
-                    elapsed_ms: outcome.elapsed_ms,
+                    elapsed_ms: wall_ms,
                     valid,
                 });
 
@@ -456,34 +527,9 @@ fn main() -> ExitCode {
                     eprintln!("ERROR: {e}");
                     return ExitCode::from(1);
                 }
-                match fs::File::create(csv_path) {
-                    Ok(mut f) => {
-                        let _ = writeln!(
-                            f,
-                            "file_name,piece_types,pieces_per_set,max_vertices,set_area_mm2,n_max,complete_sets,wasted_area_mm2,utilization_pct,elapsed_ms,valid"
-                        );
-                        for r in &summary.records {
-                            let _ = writeln!(
-                                f,
-                                "{},{},{},{},{:.2},{},{},{:.2},{:.4},{},{}",
-                                r.file_name,
-                                r.piece_types,
-                                r.pieces_per_set,
-                                r.max_vertices,
-                                r.set_area_mm2,
-                                r.n_max,
-                                r.complete_sets,
-                                r.wasted_area_mm2,
-                                r.utilization_pct,
-                                r.elapsed_ms,
-                                r.valid
-                            );
-                        }
-                    }
-                    Err(e) => {
-                        eprintln!("ERROR writing CSV '{}': {e}", csv_path.display());
-                        return ExitCode::from(1);
-                    }
+                if let Err(e) = write_bench_csv(csv_path, &summary.records) {
+                    eprintln!("ERROR writing CSV '{}': {e}", csv_path.display());
+                    return ExitCode::from(1);
                 }
             }
 
@@ -492,17 +538,11 @@ fn main() -> ExitCode {
                     eprintln!("ERROR: {e}");
                     return ExitCode::from(1);
                 }
-                match serde_json::to_string(&summary) {
-                    Ok(json) => {
-                        if let Err(e) = fs::write(json_path, json) {
-                            eprintln!("ERROR writing JSON '{}': {e}", json_path.display());
-                            return ExitCode::from(1);
-                        }
-                    }
-                    Err(e) => {
-                        eprintln!("ERROR serializing summary: {e}");
-                        return ExitCode::from(1);
-                    }
+                if let Err(e) = write_buffered(json_path, |w| {
+                    serde_json::to_writer(&mut *w, &summary).map_err(io::Error::from)
+                }) {
+                    eprintln!("ERROR writing JSON '{}': {e}", json_path.display());
+                    return ExitCode::from(1);
                 }
             }
 
@@ -527,5 +567,94 @@ fn main() -> ExitCode {
                 ExitCode::SUCCESS
             }
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn scratch_dir(tag: &str) -> PathBuf {
+        let dir = std::env::temp_dir().join(format!("nesting_cli_{tag}_{}", std::process::id()));
+        let _ = fs::remove_dir_all(&dir);
+        fs::create_dir_all(&dir).unwrap();
+        dir
+    }
+
+    #[test]
+    fn solver_budget_reserves_io_slack_and_spent_time() {
+        assert_eq!(solver_budget_ms(5_000, 40), 5_000 - 40 - 150);
+        assert_eq!(solver_budget_ms(1_000, 0), 850);
+        assert_eq!(solver_budget_ms(250, 5), 230);
+        assert_eq!(solver_budget_ms(115_000, 0), 114_850);
+        // Never starves the solver below its 10 ms floor
+        assert_eq!(solver_budget_ms(20, 50), 10);
+        assert_eq!(solver_budget_ms(10, u64::MAX), 10);
+    }
+
+    #[test]
+    fn list_set_files_skips_directories_and_foreign_names() {
+        let dir = scratch_dir("list");
+        fs::write(dir.join("set_000002.json"), "{}").unwrap();
+        fs::write(dir.join("set_000001.json"), "{}").unwrap();
+        fs::write(dir.join("notes.json"), "{}").unwrap();
+        fs::create_dir_all(dir.join("set_000000.json")).unwrap();
+
+        let names: Vec<String> = list_set_files(&dir)
+            .unwrap()
+            .iter()
+            .map(|p| p.file_name().unwrap().to_string_lossy().into_owned())
+            .collect();
+        assert_eq!(names, vec!["set_000001.json", "set_000002.json"]);
+        assert!(list_set_files(&dir.join("missing")).is_err());
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn bench_csv_is_written_completely_and_errors_surface() {
+        let dir = scratch_dir("csv");
+        let record = BenchFileRecord {
+            file_name: "set_000000.json".into(),
+            piece_types: 2,
+            pieces_per_set: 3,
+            max_vertices: 8,
+            set_area_mm2: 1234.5,
+            n_max: 10,
+            complete_sets: 7,
+            wasted_area_mm2: safe_sheet_area(f64::MAX, f64::MAX),
+            utilization_pct: 61.25,
+            elapsed_ms: 251,
+            valid: false,
+        };
+        let csv_path = dir.join("bench.csv");
+        write_bench_csv(&csv_path, &[record]).unwrap();
+        let text = fs::read_to_string(&csv_path).unwrap();
+        let lines: Vec<&str> = text.lines().collect();
+        assert_eq!(lines.len(), 2);
+        assert!(lines[0].starts_with("file_name,"));
+        assert_eq!(lines[1], "set_000000.json,2,3,8,1234.50,10,7,0.00,61.2500,251,false");
+
+        // Writing into a directory path must fail instead of being silently ignored
+        assert!(write_bench_csv(&dir, &[]).is_err());
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn compact_output_round_trips_through_buffered_writer() {
+        let dir = scratch_dir("json");
+        let out_path = dir.join("out.json");
+        let output: OutputSpec = serde_json::from_str(
+            r#"{"placements":[{"set_id":1,"piece_id":"A","center":[10.5,20.25]}]}"#,
+        )
+        .unwrap();
+        write_buffered(&out_path, |w| {
+            serde_json::to_writer(&mut *w, &output).map_err(io::Error::from)
+        })
+        .unwrap();
+        let text = fs::read_to_string(&out_path).unwrap();
+        assert!(!text.contains('\n'), "output must be compact: {text}");
+        let parsed: OutputSpec = serde_json::from_str(&text).unwrap();
+        assert_eq!(parsed.placements.len(), 1);
+        let _ = fs::remove_dir_all(&dir);
     }
 }

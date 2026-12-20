@@ -1,4 +1,4 @@
-import React, { useMemo, useState } from "react";
+import React, { useEffect, useId, useMemo, useRef, useState } from "react";
 import { ShieldCheck, X, Search, CheckCircle2, Lock, Scale, Cpu, FileCheck2 } from "lucide-react";
 import type { ProvenanceStats, ValidationReport } from "../types/nesting";
 import ossManifest from "../generated/oss-licenses.json";
@@ -16,9 +16,13 @@ export interface OssPackageEntry {
 export interface OssManifest {
   generated_at: string;
   policy: string;
+  /** Scope counters partition the inventory: cargo_runtime + cargo_dev + npm_runtime + npm_dev === total_packages. */
   summary: {
     total_packages: number;
+    /** Cargo crates reachable from workspace members along normal or build dependency edges. */
     cargo_runtime: number;
+    /** Cargo crates reachable only through dev-dependency edges (test tooling, never linked into binaries). */
+    cargo_dev: number;
     npm_runtime: number;
     npm_dev: number;
     dev_weak_copyleft: number;
@@ -39,6 +43,16 @@ interface ComplianceDrawerProps {
 
 type DrawerTab = "dieu10" | "dieu11" | "dieu15" | "dieu22";
 
+const DRAWER_TABS = [
+  { id: "dieu10", label: "Điều 10.3 · AI & HITL", icon: Cpu },
+  { id: "dieu11", label: "Điều 11 · Privacy", icon: Lock },
+  { id: "dieu15", label: "Điều 15 · Rubric", icon: FileCheck2 },
+  { id: "dieu22", label: "Điều 22 · OSS Licenses", icon: Scale },
+] as const;
+
+const FOCUSABLE_SELECTOR =
+  'a[href], button:not([disabled]), input:not([disabled]), select:not([disabled]), textarea:not([disabled]), [tabindex]:not([tabindex="-1"])';
+
 export const ComplianceDrawer: React.FC<ComplianceDrawerProps> = ({
   open,
   onClose,
@@ -49,6 +63,61 @@ export const ComplianceDrawer: React.FC<ComplianceDrawerProps> = ({
   const [activeTab, setActiveTab] = useState<DrawerTab>("dieu10");
   const [query, setQuery] = useState("");
   const [scopeFilter, setScopeFilter] = useState<"all" | "runtime" | "dev">("all");
+  const idPrefix = useId();
+  const titleId = `${idPrefix}-title`;
+  const dialogRef = useRef<HTMLDivElement | null>(null);
+  const closeButtonRef = useRef<HTMLButtonElement | null>(null);
+  const tabRefs = useRef<Partial<Record<DrawerTab, HTMLButtonElement | null>>>({});
+  const onCloseRef = useRef(onClose);
+  onCloseRef.current = onClose;
+
+  // Move focus into the dialog on open and restore it to the invoking control on close.
+  useEffect(() => {
+    if (!open) return;
+    const previouslyFocused =
+      document.activeElement instanceof HTMLElement ? document.activeElement : null;
+    closeButtonRef.current?.focus();
+    const onKeyDown = (e: KeyboardEvent) => {
+      if (e.key === "Escape") {
+        e.preventDefault();
+        onCloseRef.current();
+        return;
+      }
+      if (e.key !== "Tab" || !dialogRef.current) return;
+      const focusables = Array.from(
+        dialogRef.current.querySelectorAll<HTMLElement>(FOCUSABLE_SELECTOR)
+      );
+      if (focusables.length === 0) return;
+      const first = focusables[0];
+      const last = focusables[focusables.length - 1];
+      const active = document.activeElement;
+      if (e.shiftKey && (active === first || !dialogRef.current.contains(active))) {
+        e.preventDefault();
+        last.focus();
+      } else if (!e.shiftKey && (active === last || !dialogRef.current.contains(active))) {
+        e.preventDefault();
+        first.focus();
+      }
+    };
+    document.addEventListener("keydown", onKeyDown);
+    return () => {
+      document.removeEventListener("keydown", onKeyDown);
+      if (previouslyFocused && previouslyFocused.isConnected) previouslyFocused.focus();
+    };
+  }, [open]);
+
+  const handleTabKeyDown = (e: React.KeyboardEvent<HTMLButtonElement>, idx: number) => {
+    let nextIdx: number | null = null;
+    if (e.key === "ArrowRight") nextIdx = (idx + 1) % DRAWER_TABS.length;
+    else if (e.key === "ArrowLeft") nextIdx = (idx - 1 + DRAWER_TABS.length) % DRAWER_TABS.length;
+    else if (e.key === "Home") nextIdx = 0;
+    else if (e.key === "End") nextIdx = DRAWER_TABS.length - 1;
+    if (nextIdx === null) return;
+    e.preventDefault();
+    const nextId = DRAWER_TABS[nextIdx].id;
+    setActiveTab(nextId);
+    tabRefs.current[nextId]?.focus();
+  };
 
   const filteredPackages = useMemo(() => {
     const q = query.trim().toLowerCase();
@@ -66,14 +135,25 @@ export const ComplianceDrawer: React.FC<ComplianceDrawerProps> = ({
   if (!open) return null;
 
   return (
-    <div className="fixed inset-0 z-50 flex justify-end bg-slate-950/70 backdrop-blur-xs">
-      <div className="w-full max-w-2xl h-full bg-slate-950 border-l border-slate-800 flex flex-col shadow-2xl">
+    <div
+      className="fixed inset-0 z-50 flex justify-end bg-slate-950/70 backdrop-blur-xs"
+      onMouseDown={(e) => {
+        if (e.target === e.currentTarget) onClose();
+      }}
+    >
+      <div
+        ref={dialogRef}
+        role="dialog"
+        aria-modal="true"
+        aria-labelledby={titleId}
+        className="w-full max-w-2xl h-full bg-slate-950 border-l border-slate-800 flex flex-col shadow-2xl"
+      >
         {/* Drawer Header */}
         <div className="px-5 py-4 border-b border-slate-800 flex items-center justify-between bg-slate-900/90">
           <div className="flex items-center gap-2.5">
             <ShieldCheck className="w-5 h-5 text-emerald-400" />
             <div>
-              <h2 className="text-sm font-semibold text-slate-100">
+              <h2 id={titleId} className="text-sm font-semibold text-slate-100">
                 Responsible AI &amp; Competition Compliance
               </h2>
               <p className="text-[11px] text-slate-400">
@@ -82,6 +162,7 @@ export const ComplianceDrawer: React.FC<ComplianceDrawerProps> = ({
             </div>
           </div>
           <button
+            ref={closeButtonRef}
             type="button"
             onClick={onClose}
             className="p-1.5 rounded hover:bg-slate-800 text-slate-400 hover:text-white"
@@ -92,19 +173,25 @@ export const ComplianceDrawer: React.FC<ComplianceDrawerProps> = ({
         </div>
 
         {/* Navigation Tabs */}
-        <div className="px-5 pt-3 border-b border-slate-800 flex gap-2 bg-slate-900/40">
-          {(
-            [
-              { id: "dieu10", label: "Điều 10.3 · AI & HITL", icon: Cpu },
-              { id: "dieu11", label: "Điều 11 · Privacy", icon: Lock },
-              { id: "dieu15", label: "Điều 15 · Rubric", icon: FileCheck2 },
-              { id: "dieu22", label: "Điều 22 · OSS Licenses", icon: Scale },
-            ] as const
-          ).map(({ id, label, icon: Icon }) => (
+        <div
+          role="tablist"
+          aria-label="Compliance sections"
+          className="px-5 pt-3 border-b border-slate-800 flex gap-2 bg-slate-900/40"
+        >
+          {DRAWER_TABS.map(({ id, label, icon: Icon }, idx) => (
             <button
               key={id}
+              ref={(el) => {
+                tabRefs.current[id] = el;
+              }}
+              id={`${idPrefix}-tab-${id}`}
               type="button"
+              role="tab"
+              aria-selected={activeTab === id}
+              aria-controls={`${idPrefix}-panel`}
+              tabIndex={activeTab === id ? 0 : -1}
               onClick={() => setActiveTab(id)}
+              onKeyDown={(e) => handleTabKeyDown(e, idx)}
               className={`inline-flex items-center gap-1.5 px-3 py-2 text-xs font-medium border-b-2 transition ${
                 activeTab === id
                   ? "border-cyan-400 text-cyan-200"
@@ -118,7 +205,13 @@ export const ComplianceDrawer: React.FC<ComplianceDrawerProps> = ({
         </div>
 
         {/* Body */}
-        <div className="flex-1 min-h-0 overflow-y-auto p-5 space-y-4">
+        <div
+          id={`${idPrefix}-panel`}
+          role="tabpanel"
+          aria-labelledby={`${idPrefix}-tab-${activeTab}`}
+          tabIndex={0}
+          className="flex-1 min-h-0 overflow-y-auto p-5 space-y-4"
+        >
           {activeTab === "dieu10" && (
             <div className="space-y-4">
               <div className="p-3.5 rounded-lg bg-slate-900 border border-slate-800 space-y-2">
@@ -282,7 +375,7 @@ export const ComplianceDrawer: React.FC<ComplianceDrawerProps> = ({
 
           {activeTab === "dieu22" && (
             <div className="space-y-3">
-              <div className="grid grid-cols-4 gap-2 text-center">
+              <div className="grid grid-cols-3 sm:grid-cols-6 gap-2 text-center">
                 <div className="p-2 rounded bg-slate-900 border border-slate-800">
                   <div className="text-[10px] text-slate-400">Total OSS</div>
                   <div className="text-sm font-bold font-mono-num text-slate-100">
@@ -296,9 +389,21 @@ export const ComplianceDrawer: React.FC<ComplianceDrawerProps> = ({
                   </div>
                 </div>
                 <div className="p-2 rounded bg-slate-900 border border-slate-800">
+                  <div className="text-[10px] text-slate-400">Cargo Dev-Only</div>
+                  <div className="text-sm font-bold font-mono-num text-slate-300">
+                    {MANIFEST.summary.cargo_dev}
+                  </div>
+                </div>
+                <div className="p-2 rounded bg-slate-900 border border-slate-800">
                   <div className="text-[10px] text-slate-400">npm Runtime</div>
                   <div className="text-sm font-bold font-mono-num text-emerald-300">
                     {MANIFEST.summary.npm_runtime}
+                  </div>
+                </div>
+                <div className="p-2 rounded bg-slate-900 border border-slate-800">
+                  <div className="text-[10px] text-slate-400">npm Build-Tool</div>
+                  <div className="text-sm font-bold font-mono-num text-slate-300">
+                    {MANIFEST.summary.npm_dev}
                   </div>
                 </div>
                 <div className="p-2 rounded bg-slate-900 border border-slate-800">
@@ -314,6 +419,7 @@ export const ComplianceDrawer: React.FC<ComplianceDrawerProps> = ({
                   <Search className="w-3.5 h-3.5 text-slate-500 absolute left-2.5 top-2" />
                   <input
                     type="text"
+                    aria-label="Filter OSS packages"
                     value={query}
                     onChange={(e) => setQuery(e.target.value)}
                     placeholder="Filter package, license, or ecosystem..."
@@ -325,6 +431,7 @@ export const ComplianceDrawer: React.FC<ComplianceDrawerProps> = ({
                     <button
                       key={sc}
                       type="button"
+                      aria-pressed={scopeFilter === sc}
                       onClick={() => setScopeFilter(sc)}
                       className={`px-2 py-1 rounded capitalize ${
                         scopeFilter === sc

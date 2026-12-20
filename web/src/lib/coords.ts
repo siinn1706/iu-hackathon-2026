@@ -95,3 +95,61 @@ export function zoomViewportAroundPoint(
     vbH: nextH,
   };
 }
+
+/** Even-odd point-in-polygon test (boundary points may report either side). */
+export function pointInPolygon(pt: Point2D, vertices: Point2D[]): boolean {
+  const [px, py] = pt;
+  let inside = false;
+  for (let i = 0, j = vertices.length - 1; i < vertices.length; j = i++) {
+    const [xi, yi] = vertices[i];
+    const [xj, yj] = vertices[j];
+    if (yi > py !== yj > py && px < ((xj - xi) * (py - yi)) / (yj - yi) + xi) {
+      inside = !inside;
+    }
+  }
+  return inside;
+}
+
+/**
+ * Returns a label anchor guaranteed to lie inside a simple polygon, including concave shapes
+ * (C-pockets, L-shapes) whose vertex centroid falls outside the material. Uses the centroid when
+ * it is interior, otherwise the midpoint of the widest interior span on a few horizontal scanlines.
+ */
+export function polygonLabelPoint(vertices: Point2D[]): Point2D {
+  const n = vertices.length;
+  if (n === 0) return [0, 0];
+  let sx = 0;
+  let sy = 0;
+  let minY = Infinity;
+  let maxY = -Infinity;
+  for (const [x, y] of vertices) {
+    sx += x;
+    sy += y;
+    if (y < minY) minY = y;
+    if (y > maxY) maxY = y;
+  }
+  const centroid: Point2D = [sx / n, sy / n];
+  if (n < 3 || pointInPolygon(centroid, vertices)) return centroid;
+
+  const h = maxY - minY;
+  const scanlines = [centroid[1], minY + h * 0.5, minY + h * 0.25, minY + h * 0.75];
+  let best: { width: number; pt: Point2D } | null = null;
+  for (const y of scanlines) {
+    const xs: number[] = [];
+    for (let i = 0, j = n - 1; i < n; j = i++) {
+      const [xi, yi] = vertices[i];
+      const [xj, yj] = vertices[j];
+      if (yi > y !== yj > y) {
+        xs.push(((xj - xi) * (y - yi)) / (yj - yi) + xi);
+      }
+    }
+    xs.sort((a, b) => a - b);
+    for (let k = 0; k + 1 < xs.length; k += 2) {
+      const width = xs[k + 1] - xs[k];
+      if (!best || width > best.width) {
+        best = { width, pt: [(xs[k] + xs[k + 1]) * 0.5, y] };
+      }
+    }
+  }
+  return best && best.width > 0 ? best.pt : centroid;
+}

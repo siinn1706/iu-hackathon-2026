@@ -3,7 +3,20 @@
 $repoRoot = Split-Path -Parent $PSScriptRoot
 $trainDir = Join-Path $repoRoot "data\ITHackathon\train"
 $docsDir = Join-Path $repoRoot "docs"
-$targetDir = Join-Path $repoRoot "target"
+# Cargo writes build output to $env:CARGO_TARGET_DIR when set; otherwise to <workspace>/target.
+$targetDir = if ([string]::IsNullOrWhiteSpace($env:CARGO_TARGET_DIR)) {
+    Join-Path $repoRoot "target"
+} elseif ([System.IO.Path]::IsPathRooted($env:CARGO_TARGET_DIR)) {
+    $env:CARGO_TARGET_DIR
+} else {
+    Join-Path $repoRoot $env:CARGO_TARGET_DIR
+}
+$onWindows = $IsWindows -or $env:OS -eq "Windows_NT"
+$cliExeName = if ($onWindows) { "nesting-cli.exe" } else { "nesting-cli" }
+
+# Acceptance gate for the short-budget sweep: generous slack over the 250 ms budget, never more.
+$sweepBudgetMs = 250
+$sweepMaxMsLimit = 400
 
 New-Item -ItemType Directory -Force -Path $docsDir | Out-Null
 New-Item -ItemType Directory -Force -Path $targetDir | Out-Null
@@ -15,13 +28,16 @@ $bench50Csv = Join-Path $targetDir "bench-50-fast5s.csv"
 $reportMd = Join-Path $docsDir "benchmark-report.md"
 
 Write-Host "Building nesting-cli (release)..."
-cargo build --release -p nesting-cli
+cargo build --release -p nesting-cli --manifest-path (Join-Path $repoRoot "Cargo.toml")
 if ($LASTEXITCODE -ne 0) { throw "cargo build --release -p nesting-cli failed" }
 
-$cliBin = Join-Path $repoRoot "target\release\nesting-cli.exe"
+$cliBin = Join-Path (Join-Path $targetDir "release") $cliExeName
+if (-not (Test-Path -LiteralPath $cliBin -PathType Leaf)) {
+    throw "nesting-cli binary not found at $cliBin after build"
+}
 
-Write-Host "Running Full 1,000-file official training sweep (250 ms/file, seed=42)..."
-& $cliBin bench --dir $trainDir --timeout-ms 250 --seed 42 --json-out $bench1000Json --csv-out $bench1000Csv
+Write-Host "Running Full 1,000-file official training sweep ($sweepBudgetMs ms/file, seed=42)..."
+& $cliBin bench --dir $trainDir --timeout-ms $sweepBudgetMs --seed 42 --json-out $bench1000Json --csv-out $bench1000Csv
 if ($LASTEXITCODE -ne 0) { throw "Full 1,000-file benchmark failed with exit code $LASTEXITCODE" }
 
 Write-Host "Running Stratified 50-file Fast5s sweep (stride=20, preset=fast, seed=42)..."
@@ -38,9 +54,20 @@ if ($b50.files_evaluated -ne 50 -or $b50.invalid_count -ne 0) {
     throw "Stratified 50-file Fast5s sweep failed invariant: evaluated=$($b50.files_evaluated), invalid=$($b50.invalid_count)"
 }
 
+# A feasible instance (n_max >= 1) that returns zero complete sets is a solver starvation.
+$zeroSetFiles = @($b1000.records | Where-Object { $_.n_max -ge 1 -and $_.complete_sets -eq 0 })
+if ($zeroSetFiles.Count -ne 0) {
+    $sample = ($zeroSetFiles | Select-Object -First 10 | ForEach-Object { $_.file_name }) -join ", "
+    throw "Full 1000-file sweep failed invariant: $($zeroSetFiles.Count) feasible file(s) produced 0 complete sets (e.g. $sample)"
+}
+if ($b1000.max_ms -gt $sweepMaxMsLimit) {
+    throw "Full 1000-file sweep failed invariant: max_ms=$($b1000.max_ms) exceeds $sweepMaxMsLimit ms on the $sweepBudgetMs ms budget"
+}
+
 $bench1000SizeKb = [math]::Round((Get-Item $bench1000Json).Length / 1024.0, 1)
 
-$sortedByUtil = $b1000.records | Sort-Object -Property utilization_pct -Descending
+# Deterministic ordering: utilization descending, ties broken by file name ascending.
+$sortedByUtil = $b1000.records | Sort-Object -Property @{ Expression = { [double]$_.utilization_pct }; Descending = $true }, @{ Expression = { [string]$_.file_name }; Descending = $false }
 $top5 = $sortedByUtil | Select-Object -First 5
 $bottom5 = $sortedByUtil | Select-Object -Last 5
 
@@ -69,8 +96,10 @@ Generated automatically from verified release execution receipts (`nesting-cli b
    - Accelerated with flat `EdgeBvh` trees and a bounded uniform `SpatialIndex` (`<= 65,536` grid cells with zero-clone `rollback_to`), validating dense `200`-piece x `96`-vertex layouts in `< 5 ms`.
 2. **Multi-Stage Anytime Nesting Engine**:
    - **OBB Principal Alignment**: Andrew's monotone-chain convex hull + minimum-height OBB angle normalization aligning arbitrary curved garment panels horizontally before generating OBB-aligned orientation banks.
-   - **Periodic Super-Block Tiling + Tail Completion**: Optimizes compact `1`-set and `2`-set complementary-interlocked super-blocks across vertical row subdivisions, tiles verified copies across the sheet with `g_safe = 1.005 mm` pitch, and packs additional complete sets into remaining right tail strips.
-   - **Parallel Portfolio & Anytime Strip Compaction (`rayon`)**: Runs 8 deterministic ordering strategies in parallel, followed by target `(n_best + 1)` Ruin-and-Recreate / Simulated Annealing epochs and centroid-pivoted `(dx, dy, dθ)` micro-compaction under a hard `112s` search cutoff (`<= 115s` total under the `120s` limit) with immediate early exit on `n == n_max` or strip plateau to win `< 0.01 mm²` execution-time tie-breakers.
+   - **Phase-0 Guaranteed Seed**: Immediately after preprocessing, a single-thread sequential pack of one complete set (widening to four poses on narrow `L < W` sheets) is replicated across the empty sheet and held in memory as a guaranteed fallback, so even the shortest budget never returns an empty layout on a feasible instance.
+   - **Y-Band Contact Slicing**: Leftward slides query only the spatial-grid rows overlapping the moving piece's vertical band and bracket contact using exact clipped polygon spans and circle chords (`x_span_in_y_band`), emitting anchors on both sides of each obstacle instead of whole-shape bounding boxes.
+   - **Periodic Super-Block Tiling + L-Shaped Completion**: Optimizes compact `1`-set and `2`-set complementary-interlocked (`θ`, `θ + π`) super-blocks across vertical row subdivisions, compacts them inside each sub-band, tiles verified copies across the sheet with `g_safe = 1.005 mm` pitch, seals the filled interior grid as static obstacles, and packs additional complete sets into both the top horizontal band above the tiled grid and the right tail strip.
+   - **Parallel Portfolio & Anytime Strip Compaction (`rayon`)**: Runs deterministic ordering strategies in parallel (falling back to sequential strategies on very short budgets), followed by target `(n_best + 1)` Ruin-and-Recreate / stateful Simulated Annealing epochs and centroid-pivoted `(dx, dy, dθ)` micro-compaction under a hard `110s` search cutoff (well inside the `120s` limit) with immediate early exit on `n == n_max` or strip plateau to win `< 0.01 mm²` execution-time tie-breakers.
    - **Zero-Invalid Post-Serialization Gate**: Every promoted solution is serialized to 12-decimal JSON numeric tokens (`serde_json::value::RawValue`), re-parsed, and passed through `checker::validate_exact` before emission.
 3. **Anti-Cheat Isolation & Full-Stack Web CAD Studio**:
    - Root Cargo workspace (`nesting-core`, `nesting-cli`) explicitly excludes `crates/nesting-server`, ensuring `nesting-cli` and root `Cargo.lock` contain **zero** network crates.

@@ -1,7 +1,7 @@
 ---
 phase: 1
 title: "Checker, Geometry Soundness & Điều 9 Schema"
-status: pending
+status: completed
 priority: P1
 effort: "2.5h"
 dependencies: []
@@ -30,21 +30,21 @@ Eliminate the unconditional oversized-circle `f64::clamp` panic, close the mirro
 
 ## Tasks & Steps
 
-- [ ] Extend `crates/nesting-core/src/model.rs`:
+- [x] Extend `crates/nesting-core/src/model.rs`:
   - Add `ObstacleZone` enforcing XOR between `vertices: Vec<[f64; 2]>` and `center: [f64; 2] + radius: f64`.
   - Add `#[serde(default, skip_serializing_if = "Vec::is_empty")] pub forbidden_zones: Vec<ObstacleZone>` to `InputSpec` (`#[derive(Default)]`) and `#[serde(default, skip_serializing_if = "Option::is_none")] pub allowed_angles_deg: Option<Vec<[f64; 2]>>` to `PieceDef` (updating `RawPieceDef` deserialization at lines `52, 57` and dynamic `serialize_map(Some(3 + usize::from(self.allowed_angles_deg.is_some())))` at line `79`).
   - Add `#[serde(default, skip_serializing_if = "Option::is_none")] pub job_id: Option<u64>` to `BenchSummary` (`lines 369-384`), a shared `pub fn safe_sheet_area(l: f64, w: f64) -> f64`, and `ForbiddenZoneViolation` / `AngleConstraintViolation` on `ViolationKind`.
-- [ ] Update all `31` `InputSpec` / `PieceDef` struct literals across `checker.rs` (`16` sites), `solver.rs` (`12` sites), and `crates/nesting-server/src/routes.rs` (`3` sites), explicitly passing `allowed_angles_deg: None` on `PieceDef` literals (never adding a bogus `Default` on `PieceShape`).
-- [ ] Fix `crates/nesting-core/src/geom.rs` `segments_intersect_witness` (`lines 205-244`): replace `scale.max(1.0)` with `scale > 1e-30 && rxs.abs() > 1e-12 * scale`, restrict interior parameter check to `(0.0..=1.0).contains(&t) && (0.0..=1.0).contains(&u)`, and keep the four Euclidean `point_on_segment(..., 1e-12)` endpoint checks.
-- [ ] Fix `crates/nesting-core/src/checker.rs` oversized-circle clamp panic (`lines 542-545`) via `clamp_circle_axis(c, r, dim) = if 2.0 * r <= dim { c.clamp(r, dim - r) } else { 0.5 * dim }`.
-- [ ] Add `pub fn procrustes_rigid_fit_so2_with_witness` in `checker.rs` (`lines 91-147`) enforcing `signed_area(q) > 0.0` (never cancellation-prone `det(H) > 0.0`) and returning `worst_idx` (with `procrustes_rigid_fit_so2` delegating to preserve its 4-tuple signature); update `validate_internal` (`lines 417-444`) to emit `witness_a = q_verts.get(worst_idx).copied()` and `witness_b = q_hat.get(worst_idx).copied()`.
-- [ ] Add cancellable entrypoints (`validate_exact_cancellable`, `validate_locked_cancellable` taking `Option<&AtomicBool>`) and a sub-quadratic `min_clearance_mm` fallback in `validate_internal` (`lines 672-769`) when `min_clearance.is_none() && items.len() >= 2`:
+- [x] Update all `31` `InputSpec` / `PieceDef` struct literals across `checker.rs` (`16` sites), `solver.rs` (`12` sites), and `crates/nesting-server/src/routes.rs` (`3` sites), explicitly passing `allowed_angles_deg: None` on `PieceDef` literals (never adding a bogus `Default` on `PieceShape`).
+- [x] Fix `crates/nesting-core/src/geom.rs` `segments_intersect_witness` (`lines 205-244`): replace `scale.max(1.0)` with `scale > 1e-30 && rxs.abs() > 1e-12 * scale`, restrict interior parameter check to `(0.0..=1.0).contains(&t) && (0.0..=1.0).contains(&u)`, and keep the four Euclidean `point_on_segment(..., 1e-12)` endpoint checks.
+- [x] Fix `crates/nesting-core/src/checker.rs` oversized-circle clamp panic (`lines 542-545`) via `clamp_circle_axis(c, r, dim) = if 2.0 * r <= dim { c.clamp(r, dim - r) } else { 0.5 * dim }`.
+- [x] Add `pub fn procrustes_rigid_fit_so2_with_witness` in `checker.rs` (`lines 91-147`) enforcing `signed_area(q) > 0.0` (never cancellation-prone `det(H) > 0.0`) and returning `worst_idx` (with `procrustes_rigid_fit_so2` delegating to preserve its 4-tuple signature); update `validate_internal` (`lines 417-444`) to emit `witness_a = q_verts.get(worst_idx).copied()` and `witness_b = q_hat.get(worst_idx).copied()`.
+- [x] Add cancellable entrypoints (`validate_exact_cancellable`, `validate_locked_cancellable` taking `Option<&AtomicBool>`) and a sub-quadratic `min_clearance_mm` fallback in `validate_internal` (`lines 672-769`) when `min_clearance.is_none() && items.len() >= 2`:
   - Seed `best_d` AND initialize `min_clearance = Some(seed_d)` from the exact `exact_shape_distance_witness` of adjacent pairs in BOTH X-sorted and Y-sorted orders (`O(N log N)`).
   - Sweep along the wider spread axis (`X` vs `Y`), pruning inner pairs whenever `dx >= best_d || dy >= best_d`, polling `cancel` every `4,096` pairs, and tightening `(best_d, min_clearance)` via `CanonicalGeom::distance_below(&other, best_d)`.
-- [ ] Enforce optional `forbidden_zones` and `allowed_angles_deg` inside `validate_input_spec` and `validate_internal`:
+- [x] Enforce optional `forbidden_zones` and `allowed_angles_deg` inside `validate_input_spec` and `validate_internal`:
   - `forbidden_zones.len() <= 64`: polygons pass `is_simple_polygon`; circles enforce finite `|center[0]|, |center[1]| <= MAX_COORD_ABS` and finite `0.0 < radius <= MAX_RADIUS`; every placed piece must satisfy `>= 1.0 - EPS` solid clearance from every forbidden zone (`ForbiddenZoneViolation`).
   - `allowed_angles_deg`: `1..=16` finite `[lo_deg, hi_deg]` windows with `lo_deg, hi_deg ∈ [-360.0, 720.0]`, normalizing wrap-around (`if hi < lo { hi + 360.0 }`, verifying `0.0 <= span <= 360.0`) into canonical `(start_rad, arc_len_rad)` (ignored for `PieceShape::Circle`); verify reconstructed Procrustes `theta` falls within any normalized window with modular tolerance `ANGLE_EPS_RAD = 1e-5` (`AngleConstraintViolation`).
-- [ ] Write unit tests in `crates/nesting-core/src/geom.rs` and `checker.rs` covering: oversized circle `L=500, W=80, r=50` returns `OutOfBounds` without panicking; mirror-reflected thin CW triangle (`signed_area < 0`, height `1.001e-6 mm`) fails rigid-fit while valid `10,000 × 2e-5 mm` rotated `45°` identity polygon PASSES; `8e-7 mm` crossing micro-segments fail `is_simple_polygon`; `RigidFitError` on vertex `3` points `witness_a/b` to vertex `3`; valid 2-piece layout spaced `5.0 mm` apart AND vertically stacked `500`-piece column spaced `2.0 mm` apart report exact `min_clearance_mm` fast; and `forbidden_zones` + wrapped `[357.0, 3.0]` / `[-3.0, 3.0]` `allowed_angles_deg` validation.
+- [x] Write unit tests in `crates/nesting-core/src/geom.rs` and `checker.rs` covering: oversized circle `L=500, W=80, r=50` returns `OutOfBounds` without panicking; mirror-reflected thin CW triangle (`signed_area < 0`, height `1.001e-6 mm`) fails rigid-fit while valid `10,000 × 2e-5 mm` rotated `45°` identity polygon PASSES; `8e-7 mm` crossing micro-segments fail `is_simple_polygon`; `RigidFitError` on vertex `3` points `witness_a/b` to vertex `3`; valid 2-piece layout spaced `5.0 mm` apart AND vertically stacked `500`-piece column spaced `2.0 mm` apart report exact `min_clearance_mm` fast; and `forbidden_zones` + wrapped `[357.0, 3.0]` / `[-3.0, 3.0]` `allowed_angles_deg` validation.
 
 ## Verification
 

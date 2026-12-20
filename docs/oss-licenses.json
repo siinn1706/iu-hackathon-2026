@@ -1,9 +1,10 @@
 {
-  "generated_at": "2026-12-19T15:24:34Z",
+  "generated_at": "2026-12-20T04:45:28Z",
   "policy": "Permissive SPDX allowlist for runtime; build-tool-only MPL-2.0 documented; strong copyleft (GPL/AGPL/SSPL) blocked",
   "summary": {
     "total_packages": 209,
-    "cargo_runtime": 91,
+    "cargo_runtime": 88,
+    "cargo_dev": 3,
     "npm_runtime": 4,
     "npm_dev": 114,
     "dev_weak_copyleft": 2,
@@ -438,7 +439,7 @@
       "name": "pin-project-internal",
       "version": "1.2.0",
       "license": "Apache-2.0 OR MIT",
-      "scope": "runtime",
+      "scope": "dev",
       "classification": "permissive",
       "repository": "https://github.com/taiki-e/pin-project"
     },
@@ -456,7 +457,7 @@
       "name": "pin-project",
       "version": "1.2.0",
       "license": "Apache-2.0 OR MIT",
-      "scope": "runtime",
+      "scope": "dev",
       "classification": "permissive",
       "repository": "https://github.com/taiki-e/pin-project"
     },
@@ -717,7 +718,7 @@
       "name": "tower",
       "version": "0.4.13",
       "license": "MIT",
-      "scope": "runtime",
+      "scope": "dev",
       "classification": "permissive",
       "repository": "https://github.com/tower-rs/tower"
     },

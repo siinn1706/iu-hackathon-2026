@@ -2,6 +2,8 @@ import { describe, expect, it } from "vitest";
 import {
   computeFitViewport,
   mathToSvg,
+  pointInPolygon,
+  polygonLabelPoint,
   polygonToSvgPoints,
   signedArea2D,
   svgToMath,
@@ -60,5 +62,36 @@ describe("coords +Y-up <-> SVG projection", () => {
     expect(vp.vbH).toBeGreaterThan(1500);
     expect(vp.vbX + vp.vbW / 2).toBeCloseTo(3000, 6);
     expect(vp.vbY + vp.vbH / 2).toBeCloseTo(750, 6);
+  });
+});
+
+describe("concave-safe label anchor", () => {
+  it("returns an interior point for a C-shaped piece whose centroid lies in the notch", () => {
+    const cShape: [number, number][] = [
+      [0, 0],
+      [240, 0],
+      [240, 50],
+      [60, 50],
+      [60, 190],
+      [240, 190],
+      [240, 240],
+      [0, 240],
+    ];
+    const centroid = cShape.reduce(
+      (acc, [x, y]) => [acc[0] + x / cShape.length, acc[1] + y / cShape.length],
+      [0, 0]
+    ) as [number, number];
+    expect(pointInPolygon(centroid, cShape)).toBe(false);
+    expect(pointInPolygon(polygonLabelPoint(cShape), cShape)).toBe(true);
+  });
+
+  it("keeps the centroid for convex pieces", () => {
+    const sq: [number, number][] = [
+      [0, 0],
+      [10, 0],
+      [10, 10],
+      [0, 10],
+    ];
+    expect(polygonLabelPoint(sq)).toEqual([5, 5]);
   });
 });

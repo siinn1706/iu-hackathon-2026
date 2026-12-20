@@ -1,7 +1,7 @@
 ---
 phase: 3
 title: "CLI Wall-Clock Budget & Loopback SSE Server Resilience"
-status: pending
+status: completed
 priority: P1
 effort: "2.5h"
 dependencies: [1, 2]
@@ -28,22 +28,22 @@ Bring CLI file I/O under the hard wall-clock budget with compact streaming JSON 
 
 ## Tasks & Steps
 
-- [ ] Update `crates/nesting-cli/src/main.rs` `Commands::Solve` and `Commands::Bench`:
+- [x] Update `crates/nesting-cli/src/main.rs` `Commands::Solve` and `Commands::Bench`:
   - Start `wall_start = Instant::now()` before reading input JSON, subtract read/parse overhead + I/O slack (`150 ms` for budgets `>= 1,000 ms`, `15 ms` for short budgets) from solver timeout, and record `wall_start.elapsed().as_millis()` on `BenchFileRecord`.
   - Stream compact JSON via `serde_json::to_writer(std::io::BufWriter::new(file), &outcome.output)` in `Commands::Solve` (`line 172`) to prevent multi-second pretty-print RAM/I/O spikes on `20,000`-placement outputs.
   - Write `--csv-out` through `BufWriter` checking every `writeln!` and `flush()` (`ExitCode::from(1)` on error), use `nesting_core::model::safe_sheet_area(spec.l, spec.w)` on failed records, and filter `read_dir` entries with `file_type().is_ok_and(|ft| ft.is_file())`.
-- [ ] Harden `host_allowlist_middleware` and `CorsLayer` in `crates/nesting-server/src/routes.rs` & `main.rs`:
+- [x] Harden `host_allowlist_middleware` and `CorsLayer` in `crates/nesting-server/src/routes.rs` & `main.rs`:
   - Reject `> 1` `Host` headers (`400 Bad Request`), reject any `@` userinfo, whitespace, or conflicting `Host` vs `req.uri().authority()` (`403 Forbidden`), fail closed (`403`) when both are absent, and restrict allowed ports to the bound `port` (plus `5173` only in dev mode).
   - Add `pub fn build_router_with_port(state: Arc<AppState>, port: u16) -> Router` (keeping `pub fn build_router(state)` delegating to `3001`) using `AllowOrigin::predicate` allowing `http://{127.0.0.1,localhost,[::1]}:{port}` in production, and adding `:5173` ONLY when `std::env::var("NESTING_DEV_CORS").as_deref() == Ok("1") || !state.web_dist_dir.exists()`.
-- [ ] Fix `validate_semaphore` permit leak and Tokio blocking calls in `routes.rs`:
+- [x] Fix `validate_semaphore` permit leak and Tokio blocking calls in `routes.rs`:
   - In BOTH `api_validate` and `api_solve` (`locked_placements.len() <= MAX_HTTP_VALIDATE_PLACEMENTS` -> `413`), acquire `_permit`, create `let cancel = Arc::new(AtomicBool::new(false))`, **move `_permit` into the `spawn_blocking` closure** running `validate_exact_cancellable` / `validate_locked_cancellable`, and store `cancel.store(true, Ordering::Relaxed)` if the `5s` `tokio::time::timeout` fires so the semaphore slot stays occupied until the blocking thread exits cleanly.
   - Offload `count_dataset_files`, `list_dataset_files`, `resolve_dataset_file` (with `is_file()`), and cache pruning off async Tokio threads.
-- [ ] Fix SSE channel deadlock, cache safety & `api_bench` accounting in `state.rs` and `routes.rs`:
+- [x] Fix SSE channel deadlock, cache safety & `api_bench` accounting in `state.rs` and `routes.rs`:
   - Return `summary` (with `job_id: Some(job_id)`) from `api_bench`'s `spawn_blocking` (removing `tx.blocking_send`); read dataset files via `state.resolve_dataset_file`; use `safe_sheet_area(spec.l, spec.w)` and record `BenchFileRecord { valid: false, ... }` + emit `progress` (including `"job_id": job_id`) on read/parse/solve errors.
   - Write cached outputs atomically via `.tmp` + `std::fs::rename` enforcing a `256 MB` total cache quota (honoring `CARGO_TARGET_DIR` / temp dir), pruning only stale job directories (`id != current_job_id && id != last_completed_bench_job_id`).
   - Extract `?job_id=` on `GET /api/bench/result/:name` via `Query<BenchResultQuery>` with typed `job_id: Option<u64>` (rejecting `Some(0)` and verifying `fs::canonicalize` stays inside `canonical_cache_root`).
   - Emit SSE `error` on serialization failure in BOTH `api_solve` and `api_bench`; call `state_clone.finish_job(job_id, done_tx).await` **before** flushing the terminal SSE frame with a `15s` timeout so `active_job` never wedges while throttled tabs still receive completed outcomes.
-- [ ] Add integration tests in `crates/nesting-server/src/routes.rs` covering: missing `Host` (`403`), duplicate `Host` (`400`), `@` authority spoof (`403`), malformed IPv6 `[::1].evil.com:3001` (`403`), production `:5173` CORS rejection vs dev opt-in allow, custom `NESTING_PORT` CORS allow, stalled bounded SSE receiver releasing `active_job` promptly, typed `?job_id=` cache lookup, and corrupt/extreme dataset file counted as `invalid_count: 1` without serialization failure in `/api/bench`.
+- [x] Add integration tests in `crates/nesting-server/src/routes.rs` covering: missing `Host` (`403`), duplicate `Host` (`400`), `@` authority spoof (`403`), malformed IPv6 `[::1].evil.com:3001` (`403`), production `:5173` CORS rejection vs dev opt-in allow, custom `NESTING_PORT` CORS allow, stalled bounded SSE receiver releasing `active_job` promptly, typed `?job_id=` cache lookup, and corrupt/extreme dataset file counted as `invalid_count: 1` without serialization failure in `/api/bench`.
 
 ## Verification
 

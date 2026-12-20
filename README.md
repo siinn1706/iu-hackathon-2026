@@ -93,10 +93,10 @@ Full breakdown and Registration Dossier tables are stored in [`docs/benchmark-re
 
 | Suite | Files | Valid Rate | Invalid | Mean Sets (`n`) | Total Sets | Mean Util % | Median Util % | Mean WA (mm²) | p50 | p95 | Max |
 |---|---:|---:|---:|---:|---:|---:|---:|---:|---:|---:|---:|
-| **Full Corpus (`250 ms/file`, `seed=42`)** | 1,000 | **100.00%** (1000/1000) | **0** | 15.06 | 15,065 | **64.27%** | 67.15% | 3,215,721.0 | 226 ms | 240 ms | 1,740 ms |
-| **Stratified `Fast5s` (`50 files`, `stride=20`)** | 50 | **100.00%** (50/50) | **0** | 15.18 | 759 | **68.90%** | 68.79% | 2,799,109.2 | 4,981 ms | 4,995 ms | 5,003 ms |
+| **Full Corpus (`250 ms/file`, `seed=42`)** | 1,000 | **100.00%** (1000/1000) | **0** | 16.41 | 16,405 | **70.55%** | 70.38% | 2,650,612.3 | 192 ms | 205 ms | 247 ms |
+| **Stratified `Fast5s` (`50 files`, `stride=20`)** | 50 | **100.00%** (50/50) | **0** | 15.84 | 792 | **72.03%** | 71.63% | 2,517,084.6 | 2,438 ms | 3,625 ms | 4,426 ms |
 
-Top instances at `250 ms/file` reach **82.02% utilization** (`set_000707.json`, 33/40 sets, 10 piece types / 22 pcs per set, `0` violations).
+At `250 ms/file`, **0** feasible files end with zero complete sets and the slowest file finishes in `247 ms`; `scripts/export-b3-b5-report.ps1` fails the run if either gate (`0` zero-set files, `max_ms <= 400 ms`) is breached. Top instances reach **84.81% utilization** (`set_000957.json`, 28/33 sets, 15 piece types / 35 pcs per set, `0` violations).
 
 ---
 
@@ -110,9 +110,25 @@ Top instances at `250 ms/file` reach **82.02% utilization** (`set_000707.json`, 
 
 ## 7. Final Round Extensibility (Điều 9)
 
-The engine is designed for live Final Round requirement extensions without architectural rewrites:
-- **Fabric Defect / Forbidden Zones**: `SpatialIndex::insert_static_obstacle` seeds arbitrary forbidden polygon/circle obstacles directly into broad-phase and `EdgeBvh` collision checks.
-- **Per-Piece Grainline Angle Restrictions**: `PiecePreprocess::candidate_angles: Vec<(f64, f64)>` constrains both discrete orientation sampling and continuous `(dx, dy, dθ)` compaction to allowed angular windows (e.g., `[(0, 0), (π, π)]`), proven by `test_locked_obstacle_and_restricted_angle_seam`.
+The engine is designed for live Final Round requirement extensions without architectural rewrites. Both extensions are optional fields of the input JSON; files without them (the whole official corpus) parse and solve unchanged:
+
+```json
+{
+  "L": 2000, "W": 1500,
+  "forbidden_zones": [
+    { "vertices": [[100, 100], [300, 100], [300, 250], [100, 250]] },
+    { "center": [1200, 700], "radius": 40 }
+  ],
+  "pieces": [
+    { "id": "front", "quantity": 2, "vertices": [[0, 0], [400, 0], [400, 600], [0, 600]],
+      "allowed_angles_deg": [[-3, 3], [177, 183]] }
+  ]
+}
+```
+
+- **Fabric Defect / Forbidden Zones (`forbidden_zones`)**: Each zone is either a polygon (`vertices`) or a solid disc (`center` + `radius`), never both. The solver inserts every zone as a static obstacle (`SpatialIndex::insert_static_obstacle`) in broad-phase and `EdgeBvh` collision checks, and the exact checker requires every placed piece to keep `>= 1 mm` clearance from every zone.
+- **Per-Piece Grainline Windows (`allowed_angles_deg`)**: A list of `[lo_deg, hi_deg]` CCW rotation windows relative to the input definition; `hi < lo` wraps through `0°` (e.g. `[357, 3]`). Orientation sampling and continuous `(dx, dy, dθ)` compaction both stay inside the windows (clamped along the shortest arc), and the checker rejects placements outside them. Ignored for circles.
+- Covered by `test_public_forbidden_zones_and_angle_windows_are_honored`, `test_wrapped_grainline_solve_and_compaction_stay_in_window`, `test_forbidden_zone_clearance_and_zone_schema`, `test_allowed_angle_windows_wrap_around_zero`, and `test_locked_obstacle_and_restricted_angle_seam`.
 
 ---
 
@@ -120,4 +136,4 @@ The engine is designed for live Final Round requirement extensions without archi
 
 - **Điều 10.3 (AI Transparency & HITL)**: Every layout displays provenance (`AI Auto-Nested`, `Human-Guided HITL`, or `External Import`), logs every manual override and compaction event, and gates exports through the exact IEEE-754 checker.
 - **Điều 11 (Zero-PII & Localhost Privacy)**: 100% offline/loopback (`127.0.0.1`), zero external trackers/CDNs, DNS-rebinding `Host` allowlist, strict CORS, and `X-Nesting-Studio: 1` CSRF protection.
-- **Điều 22 (OSS Licensing)**: Regenerate and audit all third-party Rust & npm dependencies via `scripts/generate-oss-notices.ps1` (`209` packages verified: `91` Cargo runtime, `4` npm runtime, `114` build-tool devDependencies including `2` documented dev-only `MPL-2.0` Tailwind/lightningcss build packages; **0** strong-copyleft or runtime-copyleft violations).
+- **Điều 22 (OSS Licensing)**: Regenerate and audit all third-party Rust & npm dependencies via `scripts/generate-oss-notices.ps1` (`209` packages verified: `88` Cargo runtime crates reachable through normal or build dependencies, `3` dev-only Cargo test crates, `4` npm runtime, `114` build-tool devDependencies including `2` documented dev-only `MPL-2.0` Tailwind/lightningcss build packages; **0** strong-copyleft or runtime-copyleft violations). The audit reads unfiltered `cargo metadata` for every target OS and evaluates SPDX expressions with full `OR`/`AND`/parentheses precedence, legacy Cargo `/` alternatives, and whole-string `WITH` exception matching.

@@ -217,11 +217,14 @@ pub fn segments_intersect_witness(
     let qpx = b0[0] - a0[0];
     let qpy = b0[1] - a0[1];
 
+    // Dimensionless parallelism test: |r x s| / (|r| |s|) is the sine of the angle between
+    // the segments, so micro-segments are judged by angle rather than absolute length.
     let scale = rx.hypot(ry) * sx.hypot(sy);
-    if rxs.abs() > 1e-12 * scale.max(1.0) {
+    if scale > 1e-30 && rxs.abs() > 1e-12 * scale {
         let t = cross2(qpx, qpy, sx, sy) / rxs;
         let u = cross2(qpx, qpy, rx, ry) / rxs;
-        if (-1e-12..=1.0 + 1e-12).contains(&t) && (-1e-12..=1.0 + 1e-12).contains(&u) {
+        // Endpoint touches are covered by the Euclidean checks below.
+        if (0.0..=1.0).contains(&t) && (0.0..=1.0).contains(&u) {
             let tc = t.clamp(0.0, 1.0);
             return Some([a0[0] + tc * rx, a0[1] + tc * ry]);
         }
@@ -615,6 +618,72 @@ pub fn min_height_obb_angle(vertices: &[[f64; 2]]) -> f64 {
     best_angle
 }
 
+/// Minimum-area Oriented Bounding Box alignment angle (radians), oriented so the rotated
+/// box is at least as wide as it is tall. Ties prefer the lower height.
+pub fn min_area_obb_angle(vertices: &[[f64; 2]]) -> f64 {
+    let hull = convex_hull(vertices);
+    let n = hull.len();
+    if n < 2 {
+        return 0.0;
+    }
+    let mut best_angle = 0.0;
+    let mut best_area = f64::INFINITY;
+    let mut best_height = f64::INFINITY;
+    for i in 0..n {
+        let a = hull[i];
+        let b = hull[(i + 1) % n];
+        let ex = b[0] - a[0];
+        let ey = b[1] - a[1];
+        if ex.hypot(ey) <= 1e-12 {
+            continue;
+        }
+        let rot = -ey.atan2(ex);
+        let (s, c) = rot.sin_cos();
+        let mut min_x = f64::INFINITY;
+        let mut max_x = f64::NEG_INFINITY;
+        let mut min_y = f64::INFINITY;
+        let mut max_y = f64::NEG_INFINITY;
+        for &[px, py] in &hull {
+            let rx = c * px - s * py;
+            let ry = s * px + c * py;
+            min_x = min_x.min(rx);
+            max_x = max_x.max(rx);
+            min_y = min_y.min(ry);
+            max_y = max_y.max(ry);
+        }
+        let w = max_x - min_x;
+        let h = max_y - min_y;
+        let area = w * h;
+        let (cand_rot, cand_h) = if h > w { (rot + PI * 0.5, w) } else { (rot, h) };
+        let rel = 1e-9 * best_area.max(1.0);
+        if area < best_area - rel || ((area - best_area).abs() <= rel && cand_h < best_height) {
+            best_area = area;
+            best_height = cand_h;
+            best_angle = cand_rot.rem_euclid(2.0 * PI);
+        }
+    }
+    best_angle
+}
+
+/// Rotation (radians, in `[0, 2PI)`) that aligns the longest polygon edge with the +X axis.
+pub fn longest_edge_angle(vertices: &[[f64; 2]]) -> f64 {
+    let n = vertices.len();
+    let mut best_len = 0.0;
+    let mut best_angle = 0.0;
+    for i in 0..n {
+        let a = vertices[i];
+        let b = vertices[(i + 1) % n];
+        let ex = b[0] - a[0];
+        let ey = b[1] - a[1];
+        let len = ex.hypot(ey);
+        if len > best_len {
+            best_len = len;
+            best_angle = (-ey.atan2(ex)).rem_euclid(2.0 * PI);
+        }
+    }
+    best_angle
+}
+
 #[derive(Debug, Clone)]
 struct BvhNode {
     aabb: Aabb,
@@ -993,6 +1062,70 @@ impl SpatialShape {
             SpatialShape::Circle { aabb, .. } => aabb,
         }
     }
+
+    /// Exact X extent `(min_x, max_x)` of the shape clipped to the horizontal band
+    /// `y_lo <= y <= y_hi`, or `None` when the shape does not reach into the band.
+    ///
+    /// For polygons the extremes of the clipped region lie either on a vertex inside the band
+    /// or where an edge crosses a band boundary; for circles it is the widest chord in the band.
+    pub fn x_span_in_y_band(&self, y_lo: f64, y_hi: f64) -> Option<(f64, f64)> {
+        if !(y_lo <= y_hi) {
+            return None;
+        }
+        let aabb = self.aabb();
+        if aabb.max_y < y_lo || aabb.min_y > y_hi {
+            return None;
+        }
+        match self {
+            SpatialShape::Circle { center, radius, .. } => {
+                let dy = if center[1] < y_lo {
+                    y_lo - center[1]
+                } else if center[1] > y_hi {
+                    center[1] - y_hi
+                } else {
+                    0.0
+                };
+                if dy > *radius {
+                    return None;
+                }
+                let half = (radius * radius - dy * dy).max(0.0).sqrt();
+                Some((center[0] - half, center[0] + half))
+            }
+            SpatialShape::Polygon { vertices, .. } => {
+                if aabb.min_y >= y_lo && aabb.max_y <= y_hi {
+                    return Some((aabb.min_x, aabb.max_x));
+                }
+                let mut lo = f64::INFINITY;
+                let mut hi = f64::NEG_INFINITY;
+                let n = vertices.len();
+                for i in 0..n {
+                    let a = vertices[i];
+                    let b = vertices[(i + 1) % n];
+                    if a[1] >= y_lo && a[1] <= y_hi {
+                        lo = lo.min(a[0]);
+                        hi = hi.max(a[0]);
+                    }
+                    let (ey_min, ey_max) = if a[1] <= b[1] { (a[1], b[1]) } else { (b[1], a[1]) };
+                    if ey_max - ey_min <= 0.0 {
+                        continue;
+                    }
+                    for yb in [y_lo, y_hi] {
+                        if yb > ey_min && yb < ey_max {
+                            let t = (yb - a[1]) / (b[1] - a[1]);
+                            let x = a[0] + t * (b[0] - a[0]);
+                            lo = lo.min(x);
+                            hi = hi.max(x);
+                        }
+                    }
+                }
+                if lo <= hi {
+                    Some((lo, hi))
+                } else {
+                    None
+                }
+            }
+        }
+    }
 }
 
 #[derive(Clone, Copy)]
@@ -1300,6 +1433,11 @@ impl SpatialIndex {
     }
 
     fn collides_at_inner(&self, cand: &CandRef<'_>, exclude_id: Option<usize>, g_safe: f64) -> bool {
+        self.first_blocker(cand, exclude_id, g_safe).is_some()
+    }
+
+    /// Id of the first indexed entry closer than `g_safe` to `cand`, if any.
+    fn first_blocker(&self, cand: &CandRef<'_>, exclude_id: Option<usize>, g_safe: f64) -> Option<usize> {
         let aabb = cand.aabb();
         let (x0, x1, y0, y1) = self.cell_range(&aabb, g_safe);
         let mut checked: SmallVec<[usize; 32]> = SmallVec::new();
@@ -1315,16 +1453,43 @@ impl SpatialIndex {
                     }
                     checked.push(id);
                     if cand.collides_with(&self.entries[id].shape, g_safe) {
-                        return true;
+                        return Some(id);
                     }
                 }
             }
         }
-        false
+        None
     }
 
-    /// Y-band obstacle-interval contact bracketing + binary polish strictly inside a verified
-    /// collision-free bracket `[x_blocked, x_free]`. Handles concave pockets monotonically.
+    /// Unique ids of entries registered in grid cells overlapping `[x0, x1] x [y0, y1]`.
+    fn ids_in_region(&self, x0: f64, x1: f64, y0: f64, y1: f64) -> SmallVec<[usize; 64]> {
+        let region = Aabb {
+            min_x: x0,
+            min_y: y0,
+            max_x: x1,
+            max_y: y1,
+        };
+        let (cx0, cx1, ry0, ry1) = self.cell_range(&region, 0.0);
+        let mut ids: SmallVec<[usize; 64]> = SmallVec::new();
+        for ry in ry0..=ry1 {
+            let row_off = ry * self.cols;
+            for cx in cx0..=cx1 {
+                ids.extend_from_slice(&self.cells[row_off + cx]);
+            }
+        }
+        ids.sort_unstable();
+        ids.dedup();
+        ids
+    }
+
+    /// Leftmost collision-free X for `tpl` at height `y` inside `[x_min, x_max]`.
+    ///
+    /// Only grid rows overlapping the candidate's clearance band `[y - g, y + h + g]` are
+    /// queried. Each obstacle contributes exact band-clipped contact anchors on both sides
+    /// (`band_max_x + g` to its right, `band_min_x - w - g` to its left); anchors are probed in
+    /// ascending order and the first free one is polished leftward by exponential backoff and
+    /// binary search inside a verified `[blocked, free]` bracket. The returned X is always a
+    /// verified collision-free position.
     pub fn slide_left_exact(
         &self,
         tpl: &CandTemplate<'_>,
@@ -1333,32 +1498,84 @@ impl SpatialIndex {
         x_max: f64,
         g_safe: f64,
     ) -> Option<f64> {
-        if x_max < x_min - 1e-12 {
+        self.slide_left_inner(tpl, y, x_min, x_max, g_safe, None, 12)
+    }
+
+    /// [`Self::slide_left_exact`] with a coarse 5-step binary polish (sub-millimetre for brackets
+    /// up to 32 mm). Intended for ranking many candidate positions; the returned X is still a
+    /// verified collision-free position and can be refined with an exact slide afterwards.
+    pub fn slide_left_coarse(
+        &self,
+        tpl: &CandTemplate<'_>,
+        y: f64,
+        x_min: f64,
+        x_max: f64,
+        g_safe: f64,
+    ) -> Option<f64> {
+        self.slide_left_inner(tpl, y, x_min, x_max, g_safe, None, 5)
+    }
+
+    /// [`Self::slide_left_exact`] ignoring entry `exclude_id` (used to re-slide a placed piece).
+    pub fn slide_left_exact_excluding(
+        &self,
+        tpl: &CandTemplate<'_>,
+        y: f64,
+        x_min: f64,
+        x_max: f64,
+        g_safe: f64,
+        exclude_id: usize,
+    ) -> Option<f64> {
+        self.slide_left_inner(tpl, y, x_min, x_max, g_safe, Some(exclude_id), 12)
+    }
+
+    fn slide_left_inner(
+        &self,
+        tpl: &CandTemplate<'_>,
+        y: f64,
+        x_min: f64,
+        x_max: f64,
+        g_safe: f64,
+        exclude: Option<usize>,
+        polish_iters: usize,
+    ) -> Option<f64> {
+        if !(x_max >= x_min - 1e-12) {
             return None;
         }
         let x_max = x_max.max(x_min);
-        if !self.collides_at(&tpl.at(x_min, y), g_safe) {
+        let blocked =
+            |x: f64| -> bool { self.collides_at_inner(&tpl.at(x, y), exclude, g_safe) };
+        if !blocked(x_min) {
             return Some(x_min);
         }
 
+        let cand_w = tpl.aabb_w();
         let cand_h = tpl.aabb_h();
         let y_lo = y - g_safe;
         let y_hi = y + cand_h + g_safe;
 
-        let mut anchors: SmallVec<[f64; 32]> = SmallVec::new();
-        for entry in &self.entries {
-            let oa = entry.shape.aabb();
-            if oa.max_y < y_lo || oa.min_y > y_hi {
+        let mut anchors: SmallVec<[f64; 64]> = SmallVec::new();
+        // Right contact anchor of each obstacle in the band, used to jump past a known blocker.
+        let mut band_after: SmallVec<[(usize, f64); 64]> = SmallVec::new();
+        for id in self.ids_in_region(x_min - g_safe, x_max + cand_w + g_safe, y_lo, y_hi) {
+            if exclude == Some(id) {
                 continue;
             }
-            let x_after = oa.max_x + g_safe;
+            let shape = &self.entries[id].shape;
+            let Some((band_min_x, band_max_x)) = shape.x_span_in_y_band(y_lo, y_hi) else {
+                continue;
+            };
+            let x_after = band_max_x + g_safe;
+            band_after.push((id, x_after));
             if x_after >= x_min && x_after <= x_max {
                 anchors.push(x_after);
             }
-            // For concave obstacles larger than candidate, also probe interior X offset
-            if matches!(entry.shape, SpatialShape::Polygon { .. })
-                && oa.width() > tpl.aabb_w() + 2.0 * g_safe
-            {
+            let x_before = band_min_x - cand_w - g_safe;
+            if x_before >= x_min && x_before <= x_max {
+                anchors.push(x_before);
+            }
+            // Concave obstacles wider than the candidate may hide an interior pocket.
+            let oa = shape.aabb();
+            if matches!(shape, SpatialShape::Polygon { .. }) && oa.width() > cand_w + 2.0 * g_safe {
                 let mid_x = oa.min_x + 0.35 * oa.width();
                 if mid_x >= x_min && mid_x <= x_max {
                     anchors.push(mid_x);
@@ -1369,46 +1586,126 @@ impl SpatialIndex {
         anchors.sort_by(|a, b| a.total_cmp(b));
         anchors.dedup_by(|a, b| (*a - *b).abs() < 1e-4);
 
+        // Anchors are probed left to right. After a probe is blocked by obstacle B, anchors left of
+        // B's right contact anchor are skipped: positions nesting into B from the right are still
+        // reached by the leftward backoff/polish from the next free anchor.
         let mut last_blocked = x_min;
+        let mut skip_below = f64::NEG_INFINITY;
         for &x_cand in &anchors {
-            if !self.collides_at(&tpl.at(x_cand, y), g_safe) {
-                // Step left carefully to locate the exact nearest collision barrier inside [last_blocked, x_cand]
-                let mut hi = x_cand;
-                let mut lo = last_blocked;
-                let span = (hi - lo).max(0.0);
-                if span > 1e-4 {
-                    // Exponential-backoff contact bracket from hi moving leftward
-                    let mut step = (span * 0.25).clamp(0.5, 32.0);
-                    while hi - step > lo {
-                        let probe = hi - step;
-                        if !self.collides_at(&tpl.at(probe, y), g_safe) {
-                            hi = probe;
-                            step = (step * 1.5).min(hi - lo);
-                        } else {
-                            lo = probe;
-                            break;
-                        }
-                    }
-                    // Binary polish strictly inside verified [lo (blocked), hi (free)]
-                    if self.collides_at(&tpl.at(lo, y), g_safe) {
-                        for _ in 0..12 {
-                            let mid = 0.5 * (lo + hi);
-                            if self.collides_at(&tpl.at(mid, y), g_safe) {
-                                lo = mid;
-                            } else {
-                                hi = mid;
-                            }
-                        }
+            if x_cand < skip_below && x_cand < x_max {
+                continue;
+            }
+            if let Some(blocker) = self.first_blocker(&tpl.at(x_cand, y), exclude, g_safe) {
+                last_blocked = x_cand;
+                if let Some(&(_, after)) = band_after.iter().find(|&&(id, _)| id == blocker) {
+                    skip_below = skip_below.max(after - 1e-9);
+                }
+                continue;
+            }
+            let mut hi = x_cand;
+            let mut lo = last_blocked;
+            if hi - lo > 1e-4 {
+                // Exponential-backoff contact bracket moving leftward from the free anchor.
+                let mut step = ((hi - lo) * 0.25).clamp(0.5, 32.0);
+                while hi - step > lo {
+                    let probe = hi - step;
+                    if !blocked(probe) {
+                        hi = probe;
+                        step = (step * 1.5).min(hi - lo);
                     } else {
-                        hi = lo;
+                        lo = probe;
+                        break;
                     }
                 }
-                return Some(hi);
-            } else {
-                last_blocked = x_cand;
+                // Binary polish strictly inside verified [lo (blocked), hi (free)].
+                if blocked(lo) {
+                    for _ in 0..polish_iters {
+                        let mid = 0.5 * (lo + hi);
+                        if blocked(mid) {
+                            lo = mid;
+                        } else {
+                            hi = mid;
+                        }
+                    }
+                } else {
+                    hi = lo;
+                }
             }
+            return Some(hi);
         }
         None
+    }
+
+    /// Lowest reachable collision-free Y for `tpl` at fixed `ox`, searching downward from a
+    /// start height `y_start` toward `y_min` (8-step binary polish). Returns `None` when the
+    /// start position itself collides; otherwise the result is a verified free position.
+    pub fn slide_down_exact(
+        &self,
+        tpl: &CandTemplate<'_>,
+        ox: f64,
+        y_min: f64,
+        y_start: f64,
+        g_safe: f64,
+    ) -> Option<f64> {
+        self.slide_down_inner(tpl, ox, y_min, y_start, g_safe, None)
+    }
+
+    /// [`Self::slide_down_exact`] ignoring entry `exclude_id`.
+    pub fn slide_down_exact_excluding(
+        &self,
+        tpl: &CandTemplate<'_>,
+        ox: f64,
+        y_min: f64,
+        y_start: f64,
+        g_safe: f64,
+        exclude_id: usize,
+    ) -> Option<f64> {
+        self.slide_down_inner(tpl, ox, y_min, y_start, g_safe, Some(exclude_id))
+    }
+
+    fn slide_down_inner(
+        &self,
+        tpl: &CandTemplate<'_>,
+        ox: f64,
+        y_min: f64,
+        y_start: f64,
+        g_safe: f64,
+        exclude: Option<usize>,
+    ) -> Option<f64> {
+        let blocked =
+            |y: f64| -> bool { self.collides_at_inner(&tpl.at(ox, y), exclude, g_safe) };
+        if blocked(y_start) {
+            return None;
+        }
+        if y_start <= y_min + 1e-9 {
+            return Some(y_start);
+        }
+        if !blocked(y_min) {
+            return Some(y_min);
+        }
+        let mut lo = y_min;
+        let mut hi = y_start;
+        // Exponential-backoff bracket from the free start, then binary polish.
+        let mut step = ((hi - lo) * 0.125).clamp(0.25, 16.0);
+        while hi - step > lo {
+            let probe = hi - step;
+            if !blocked(probe) {
+                hi = probe;
+                step *= 2.0;
+            } else {
+                lo = probe;
+                break;
+            }
+        }
+        for _ in 0..8 {
+            let mid = 0.5 * (lo + hi);
+            if blocked(mid) {
+                lo = mid;
+            } else {
+                hi = mid;
+            }
+        }
+        Some(hi)
     }
 
     /// Samples interior void anchor candidates inside bounding boxes of placed non-convex polygons
@@ -1467,6 +1764,12 @@ impl SpatialIndex {
         out
     }
 
+    /// Candidate bottom-edge Y levels for a piece of height `cand_h` inside `[y_min, y_max]`.
+    ///
+    /// Priority levels come first: the band limits plus the contact levels (resting on top of,
+    /// or tucked under) of the 24 rightmost obstacles on the active frontier, and mid-pocket
+    /// levels of their concave members. Buried interior contact levels are appended afterwards
+    /// as an evenly sampled tail, so callers that stop early still probe the frontier.
     pub fn candidate_y_levels(
         &self,
         cand_h: f64,
@@ -1474,15 +1777,18 @@ impl SpatialIndex {
         y_max: f64,
         g_safe: f64,
     ) -> SmallVec<[f64; 64]> {
-        let mut ys: SmallVec<[f64; 64]> = SmallVec::new();
-        if y_max < y_min - 1e-9 {
-            return ys;
+        const FRONTIER: usize = 24;
+        const MAX_PRIORITY: usize = 12;
+        const MAX_INTERIOR: usize = 4;
+
+        let mut out: SmallVec<[f64; 64]> = SmallVec::new();
+        if !(y_max >= y_min - 1e-9) {
+            return out;
         }
         let y_max = y_max.max(y_min);
-        ys.push(y_min);
-        ys.push(y_max);
-        for entry in &self.entries {
-            let oa = entry.shape.aabb();
+
+        let push_levels = |shape: &SpatialShape, ys: &mut Vec<f64>| {
+            let oa = shape.aabb();
             let y_top = oa.max_y + g_safe;
             if y_top >= y_min && y_top <= y_max {
                 ys.push(y_top);
@@ -1491,33 +1797,61 @@ impl SpatialIndex {
             if y_below >= y_min && y_below <= y_max {
                 ys.push(y_below);
             }
-            // Mid-pocket Y level for concave polygons
-            if let SpatialShape::Polygon { area, .. } = entry.shape {
+            if let SpatialShape::Polygon { area, .. } = shape {
                 let box_area = oa.width() * oa.height();
-                if box_area > 1e-6 && area < 0.85 * box_area && oa.height() > cand_h + 2.0 * g_safe
+                if box_area > 1e-6 && *area < 0.85 * box_area && oa.height() > cand_h + 2.0 * g_safe
                 {
-                    let y_mid = (0.5 * (oa.min_y + oa.max_y) - 0.5 * cand_h).clamp(y_min, y_max);
-                    ys.push(y_mid);
+                    ys.push((0.5 * (oa.min_y + oa.max_y) - 0.5 * cand_h).clamp(y_min, y_max));
                 }
             }
+        };
+
+        // Split entries into the rightmost frontier and the buried interior.
+        let mut order: Vec<(f64, usize)> = self
+            .entries
+            .iter()
+            .enumerate()
+            .map(|(i, e)| (e.shape.aabb().max_x, i))
+            .collect();
+        let split = order.len().saturating_sub(FRONTIER);
+        if split > 0 {
+            order.select_nth_unstable_by(split, |a, b| a.0.total_cmp(&b.0));
         }
-        ys.sort_by(|a, b| a.total_cmp(b));
-        ys.dedup_by(|a, b| (*a - *b).abs() < 0.25);
-        // Cap Y probes to keep inner loops deterministic and fast even on 200+ placed pieces
-        if ys.len() > 24 {
-            let mut sampled: SmallVec<[f64; 64]> = SmallVec::new();
-            sampled.push(ys[0]);
-            let step = (ys.len() - 1) as f64 / 22.0;
-            for k in 1..23 {
-                let idx = ((k as f64) * step).round() as usize;
-                sampled.push(ys[idx.min(ys.len() - 1)]);
-            }
-            sampled.push(*ys.last().unwrap());
-            sampled.dedup_by(|a, b| (*a - *b).abs() < 1e-6);
-            return sampled;
+
+        let mut pri: Vec<f64> = vec![y_min, y_max];
+        for &(_, id) in &order[split..] {
+            push_levels(&self.entries[id].shape, &mut pri);
         }
-        ys
+        pri.sort_by(|a, b| a.total_cmp(b));
+        pri.dedup_by(|a, b| (*a - *b).abs() < 0.25);
+        let pri = subsample_keep_ends(&pri, MAX_PRIORITY);
+
+        let mut interior: Vec<f64> = Vec::new();
+        for &(_, id) in &order[..split] {
+            push_levels(&self.entries[id].shape, &mut interior);
+        }
+        interior.sort_by(|a, b| a.total_cmp(b));
+        interior.dedup_by(|a, b| (*a - *b).abs() < 0.25);
+        interior.retain(|y| pri.iter().all(|p| (p - *y).abs() >= 0.25));
+        let interior = subsample_keep_ends(&interior, MAX_INTERIOR);
+
+        out.extend_from_slice(&pri);
+        out.extend_from_slice(&interior);
+        out
     }
+}
+
+/// Evenly subsamples a sorted slice down to at most `cap` values, always keeping both ends.
+fn subsample_keep_ends(values: &[f64], cap: usize) -> Vec<f64> {
+    if values.len() <= cap || cap < 2 {
+        return values.iter().copied().take(cap).collect();
+    }
+    let step = (values.len() - 1) as f64 / (cap - 1) as f64;
+    let mut out: Vec<f64> = (0..cap)
+        .map(|k| values[(((k as f64) * step).round() as usize).min(values.len() - 1)])
+        .collect();
+    out.dedup_by(|a, b| (*a - *b).abs() < 1e-9);
+    out
 }
 
 #[cfg(test)]
@@ -1530,6 +1864,56 @@ mod tests {
             .iter()
             .map(|&[x, y]| [c * x - s * y + tx, s * x + c * y + ty])
             .collect()
+    }
+
+    #[test]
+    fn test_crossing_micro_segments_fail_simplicity() {
+        // Two non-adjacent 8e-7 mm edges on the top boundary cross at (5 + d/2, 10 + d/2).
+        let d = 8e-7 / std::f64::consts::SQRT_2;
+        let twisted = vec![
+            [0.0, 0.0],
+            [10.0, 0.0],
+            [10.0, 10.0],
+            [5.0 + d, 10.0],
+            [5.0, 10.0 + d],
+            [5.0 + d, 10.0 + d],
+            [5.0, 10.0],
+            [0.0, 10.0],
+        ];
+        assert!(signed_area(&twisted) > 1e-6);
+        let err = is_simple_polygon(&twisted).expect_err("micro bow-tie must be rejected");
+        assert!(err.contains("self-intersecting"), "unexpected error: {err}");
+
+        let hit = segments_intersect_witness(twisted[3], twisted[4], twisted[5], twisted[6])
+            .expect("micro segments cross");
+        assert!((hit[0] - (5.0 + 0.5 * d)).abs() < 1e-12);
+        assert!((hit[1] - (10.0 + 0.5 * d)).abs() < 1e-12);
+
+        // Same micro-scale detour without the crossing stays simple.
+        let notch = vec![
+            [0.0, 0.0],
+            [10.0, 0.0],
+            [10.0, 10.0],
+            [5.0 + d, 10.0],
+            [5.0 + d, 10.0 + d],
+            [5.0, 10.0 + d],
+            [5.0, 10.0],
+            [0.0, 10.0],
+        ];
+        assert!(is_simple_polygon(&notch).is_ok());
+    }
+
+    #[test]
+    fn test_segment_intersection_endpoint_touch_and_parallel_separation() {
+        // T-junction touch at an endpoint is still reported.
+        let hit = segments_intersect_witness([0.0, 0.0], [10.0, 0.0], [5.0, 0.0], [5.0, 5.0]);
+        assert_eq!(hit, Some([5.0, 0.0]));
+        // Parallel segments 2e-5 apart never intersect.
+        assert!(segments_intersect_witness([0.0, 0.0], [1e4, 0.0], [0.0, 2e-5], [1e4, 2e-5])
+            .is_none());
+        // Zero-length segment does not divide by zero.
+        assert!(segments_intersect_witness([0.0, 0.0], [0.0, 0.0], [1.0, 1.0], [2.0, 2.0])
+            .is_none());
     }
 
     #[test]

@@ -1,4 +1,4 @@
-import React, { useRef } from "react";
+import React, { useId, useRef } from "react";
 import { Download, Play, Square, Upload, FileJson, Sparkles } from "lucide-react";
 import type { BudgetPreset, ValidationReport } from "../types/nesting";
 
@@ -19,6 +19,8 @@ interface SolverPanelProps {
   onUploadInput: (file: File) => void;
   onUploadPlacements: (file: File) => void;
   onExportPlacements: () => void;
+  normalizeSetIds: boolean;
+  onNormalizeSetIdsChange: (value: boolean) => void;
 }
 
 export const SolverPanel: React.FC<SolverPanelProps> = ({
@@ -38,7 +40,13 @@ export const SolverPanel: React.FC<SolverPanelProps> = ({
   onUploadInput,
   onUploadPlacements,
   onExportPlacements,
+  normalizeSetIds,
+  onNormalizeSetIdsChange,
 }) => {
+  const idPrefix = useId();
+  const datasetSelectId = `${idPrefix}-dataset`;
+  const customSecondsId = `${idPrefix}-custom-seconds`;
+  const normalizeId = `${idPrefix}-normalize`;
   const inputFileRef = useRef<HTMLInputElement | null>(null);
   const outputFileRef = useRef<HTMLInputElement | null>(null);
 
@@ -106,10 +114,11 @@ export const SolverPanel: React.FC<SolverPanelProps> = ({
 
         {datasetFiles.length > 0 && (
           <div className="space-y-1">
-            <label className="text-[11px] text-slate-400">
+            <label htmlFor={datasetSelectId} className="text-[11px] text-slate-400">
               Official Dataset ({datasetFiles.length} files)
             </label>
             <select
+              id={datasetSelectId}
               value={selectedDataset}
               disabled={isSolving}
               onChange={(e) => {
@@ -152,6 +161,7 @@ export const SolverPanel: React.FC<SolverPanelProps> = ({
               key={item.id}
               type="button"
               disabled={isSolving}
+              aria-pressed={preset === item.id}
               onClick={() => onPresetChange(item.id)}
               className={`px-2 py-1.5 rounded text-xs font-medium border transition ${
                 preset === item.id
@@ -167,6 +177,7 @@ export const SolverPanel: React.FC<SolverPanelProps> = ({
         {preset === "Custom" && (
           <div className="flex items-center gap-2">
             <input
+              id={customSecondsId}
               type="number"
               min={1}
               max={115}
@@ -177,7 +188,9 @@ export const SolverPanel: React.FC<SolverPanelProps> = ({
               }
               className="w-24 bg-slate-900 border border-slate-700 rounded px-2 py-1 text-xs font-mono-num text-slate-100"
             />
-            <span className="text-xs text-slate-400">seconds (1..115)</span>
+            <label htmlFor={customSecondsId} className="text-xs text-slate-400">
+              seconds (1..115)
+            </label>
           </div>
         )}
 
@@ -211,6 +224,20 @@ export const SolverPanel: React.FC<SolverPanelProps> = ({
             <Download className="w-3.5 h-3.5" />
             Export
           </button>
+        </div>
+
+        <div className="flex items-center gap-2 pt-0.5">
+          <input
+            id={normalizeId}
+            type="checkbox"
+            checked={normalizeSetIds}
+            disabled={isSolving}
+            onChange={(e) => onNormalizeSetIdsChange(e.target.checked)}
+            className="h-3.5 w-3.5 accent-cyan-500"
+          />
+          <label htmlFor={normalizeId} className="text-[11px] text-slate-300">
+            Normalize set_id (1..n) on export
+          </label>
         </div>
       </div>
 

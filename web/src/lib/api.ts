@@ -1,5 +1,5 @@
 import type {
-  BenchFileRecord,
+  BenchProgressEvent,
   BenchRequest,
   BenchSummary,
   DatasetListResponse,
@@ -82,6 +82,21 @@ export class ApiConflictError extends Error {
   }
 }
 
+/**
+ * Raised when a streaming endpoint closes without a terminal `complete` or `error` frame,
+ * e.g. the server crashed or the connection dropped mid-stream.
+ */
+export class IncompleteStreamError extends Error {
+  constructor(url: string) {
+    super(`Stream ${url} closed before a final result was received; the shown layout may be partial.`);
+    this.name = "IncompleteStreamError";
+  }
+}
+
+export interface StopResult {
+  stopped: boolean;
+}
+
 export async function fetchHealth(): Promise<HealthResponse> {
   const res = await fetch("/api/health");
   if (!res.ok) {
@@ -98,8 +113,8 @@ export async function fetchDatasetList(): Promise<DatasetListResponse> {
   return (await res.json()) as DatasetListResponse;
 }
 
-export async function fetchDatasetFile(name: string): Promise<InputSpec> {
-  const res = await fetch(`/api/dataset/${encodeURIComponent(name)}`);
+export async function fetchDatasetFile(name: string, signal?: AbortSignal): Promise<InputSpec> {
+  const res = await fetch(`/api/dataset/${encodeURIComponent(name)}`, { signal });
   if (!res.ok) {
     const err = await safeReadError(res);
     throw new Error(err || `Failed to load ${name} (HTTP ${res.status})`);
@@ -166,6 +181,7 @@ export async function streamPostSse(
   const decoder = new TextDecoder("utf-8");
   let buffer = "";
 
+  let sawTerminal = false;
   const processFrame = (frame: string) => {
     const lines = frame.split(/\r?\n/);
     let eventName = "message";
@@ -179,6 +195,7 @@ export async function streamPostSse(
       }
     }
     if (dataLines.length > 0) {
+      if (eventName === "complete" || eventName === "error") sawTerminal = true;
       onEvent(eventName, dataLines.join("\n"));
     }
   };
@@ -201,8 +218,12 @@ export async function streamPostSse(
       buffer = buffer.slice(lastIdx);
     }
   }
+  buffer += decoder.decode();
   if (buffer.trim().length > 0) {
     processFrame(buffer);
+  }
+  if (!sawTerminal) {
+    throw new IncompleteStreamError(url);
   }
 }
 
@@ -235,16 +256,26 @@ export async function runSolveStream(
   );
 }
 
-export async function stopSolve(): Promise<void> {
-  await fetch("/api/solve/stop", {
+async function postStop(url: string): Promise<StopResult> {
+  const res = await fetch(url, {
     method: "POST",
     headers: STUDIO_HEADERS,
     body: "{}",
   });
+  if (!res.ok) {
+    const err = await safeReadError(res);
+    throw new Error(err || `Stop request failed (HTTP ${res.status})`);
+  }
+  const parsed = (await res.json()) as { stopped?: unknown };
+  return { stopped: parsed.stopped === true };
+}
+
+export function stopSolve(): Promise<StopResult> {
+  return postStop("/api/solve/stop");
 }
 
 export interface BenchStreamHandlers {
-  onProgress?: (payload: { index: number; total: number; record: BenchFileRecord }) => void;
+  onProgress?: (payload: BenchProgressEvent) => void;
   onComplete?: (summary: BenchSummary) => void;
 }
 
@@ -260,7 +291,7 @@ export async function runBenchStream(
       try {
         const parsed = JSON.parse(dataText);
         if (eventName === "progress") {
-          handlers.onProgress?.(parsed);
+          handlers.onProgress?.(parsed as BenchProgressEvent);
         } else if (eventName === "complete") {
           handlers.onComplete?.(parsed as BenchSummary);
         }
@@ -272,16 +303,24 @@ export async function runBenchStream(
   );
 }
 
-export async function stopBench(): Promise<void> {
-  await fetch("/api/bench/stop", {
-    method: "POST",
-    headers: STUDIO_HEADERS,
-    body: "{}",
-  });
+export function stopBench(): Promise<StopResult> {
+  return postStop("/api/bench/stop");
 }
 
-export async function fetchBenchResult(name: string): Promise<OutputSpec | null> {
-  const res = await fetch(`/api/bench/result/${encodeURIComponent(name)}`);
+/**
+ * Fetches the cached per-file layout of a benchmark sweep. When `jobId` is given the server
+ * resolves that exact sweep, so a result from an older or newer sweep is never returned.
+ */
+export async function fetchBenchResult(
+  name: string,
+  options: { jobId?: number | null; signal?: AbortSignal } = {}
+): Promise<OutputSpec | null> {
+  const { jobId, signal } = options;
+  const query =
+    jobId !== undefined && jobId !== null && Number.isSafeInteger(jobId) && jobId >= 0
+      ? `?job_id=${jobId}`
+      : "";
+  const res = await fetch(`/api/bench/result/${encodeURIComponent(name)}${query}`, { signal });
   if (res.status === 404) return null;
   if (!res.ok) {
     throw new Error(`Failed to fetch cached result for ${name} (HTTP ${res.status})`);

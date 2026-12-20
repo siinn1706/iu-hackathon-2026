@@ -12,13 +12,82 @@ pub const MAX_POLY_VERTICES: usize = 256;
 pub const MAX_COORD_ABS: f64 = 1e7;
 pub const MAX_RADIUS: f64 = 500_000.0;
 
-#[derive(Debug, Clone, Serialize, Deserialize)]
+pub const MAX_FORBIDDEN_ZONES: usize = 64;
+pub const MAX_ANGLE_WINDOWS: usize = 16;
+
+/// Sheet area `l * w`, or `0.0` when either dimension is non-finite, non-positive,
+/// or the product overflows.
+pub fn safe_sheet_area(l: f64, w: f64) -> f64 {
+    if l.is_finite() && w.is_finite() && l > 0.0 && w > 0.0 {
+        let area = l * w;
+        if area.is_finite() {
+            return area;
+        }
+    }
+    0.0
+}
+
+#[derive(Debug, Clone, Default, Serialize, Deserialize)]
 pub struct InputSpec {
     #[serde(rename = "L")]
     pub l: f64,
     #[serde(rename = "W")]
     pub w: f64,
     pub pieces: Vec<PieceDef>,
+    /// Fabric defect / forbidden regions every placed piece must keep `>= 1 mm` away from.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub forbidden_zones: Vec<ObstacleZone>,
+}
+
+/// A forbidden region on the sheet: either a simple CCW polygon or a solid disc.
+#[derive(Debug, Clone, PartialEq)]
+pub enum ObstacleZone {
+    Polygon { vertices: Vec<[f64; 2]> },
+    Circle { center: [f64; 2], radius: f64 },
+}
+
+#[derive(Deserialize)]
+struct RawObstacleZone {
+    vertices: Option<Vec<[f64; 2]>>,
+    center: Option<[f64; 2]>,
+    radius: Option<f64>,
+}
+
+impl<'de> Deserialize<'de> for ObstacleZone {
+    fn deserialize<D>(deserializer: D) -> Result<Self, D::Error>
+    where
+        D: Deserializer<'de>,
+    {
+        let raw = RawObstacleZone::deserialize(deserializer)?;
+        match (raw.vertices, raw.center, raw.radius) {
+            (Some(vertices), None, None) => Ok(ObstacleZone::Polygon { vertices }),
+            (None, Some(center), Some(radius)) => Ok(ObstacleZone::Circle { center, radius }),
+            _ => Err(de::Error::custom(
+                "forbidden zone must specify either 'vertices' or both 'center' and 'radius'",
+            )),
+        }
+    }
+}
+
+impl Serialize for ObstacleZone {
+    fn serialize<S>(&self, serializer: S) -> Result<S::Ok, S::Error>
+    where
+        S: Serializer,
+    {
+        match self {
+            ObstacleZone::Polygon { vertices } => {
+                let mut map = serializer.serialize_map(Some(1))?;
+                map.serialize_entry("vertices", vertices)?;
+                map.end()
+            }
+            ObstacleZone::Circle { center, radius } => {
+                let mut map = serializer.serialize_map(Some(2))?;
+                map.serialize_entry("center", center)?;
+                map.serialize_entry("radius", radius)?;
+                map.end()
+            }
+        }
+    }
 }
 
 #[derive(Debug, Clone)]
@@ -32,6 +101,9 @@ pub struct PieceDef {
     pub id: String,
     pub quantity: u32,
     pub shape: PieceShape,
+    /// Optional grainline windows `[lo_deg, hi_deg]` (CCW rotation relative to the
+    /// input definition); `hi < lo` wraps through 0°. Ignored for circles.
+    pub allowed_angles_deg: Option<Vec<[f64; 2]>>,
 }
 
 #[derive(Deserialize)]
@@ -40,6 +112,8 @@ struct RawPieceDef {
     quantity: u32,
     vertices: Option<Vec<[f64; 2]>>,
     radius: Option<f64>,
+    #[serde(default)]
+    allowed_angles_deg: Option<Vec<[f64; 2]>>,
 }
 
 impl<'de> Deserialize<'de> for PieceDef {
@@ -53,11 +127,13 @@ impl<'de> Deserialize<'de> for PieceDef {
                 id: raw.id,
                 quantity: raw.quantity,
                 shape: PieceShape::Polygon { vertices },
+                allowed_angles_deg: raw.allowed_angles_deg,
             }),
             (None, Some(radius)) => Ok(PieceDef {
                 id: raw.id,
                 quantity: raw.quantity,
                 shape: PieceShape::Circle { radius },
+                allowed_angles_deg: raw.allowed_angles_deg,
             }),
             (Some(_), Some(_)) => Err(de::Error::custom(format!(
                 "piece '{}' cannot specify both 'vertices' and 'radius'",
@@ -76,12 +152,16 @@ impl Serialize for PieceDef {
     where
         S: Serializer,
     {
-        let mut map = serializer.serialize_map(Some(3))?;
+        let len = 3 + usize::from(self.allowed_angles_deg.is_some());
+        let mut map = serializer.serialize_map(Some(len))?;
         map.serialize_entry("id", &self.id)?;
         map.serialize_entry("quantity", &self.quantity)?;
         match &self.shape {
             PieceShape::Polygon { vertices } => map.serialize_entry("vertices", vertices)?,
             PieceShape::Circle { radius } => map.serialize_entry("radius", radius)?,
+        }
+        if let Some(windows) = &self.allowed_angles_deg {
+            map.serialize_entry("allowed_angles_deg", windows)?;
         }
         map.end()
     }
@@ -231,6 +311,8 @@ pub enum ViolationKind {
     RigidFitError,
     OutOfBounds,
     ClearanceViolation,
+    ForbiddenZoneViolation,
+    AngleConstraintViolation,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -380,6 +462,9 @@ pub struct BenchSummary {
     pub max_ms: u64,
     pub seed: u64,
     pub timeout_ms: u64,
+    /// Server-side job identifier of the sweep that produced this summary.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub job_id: Option<u64>,
     pub records: Vec<BenchFileRecord>,
 }
 
@@ -401,6 +486,7 @@ impl BenchSummary {
                 max_ms: 0,
                 seed,
                 timeout_ms,
+                job_id: None,
                 records,
             };
         }
@@ -442,6 +528,7 @@ impl BenchSummary {
             max_ms,
             seed,
             timeout_ms,
+            job_id: None,
             records,
         }
     }
@@ -512,5 +599,96 @@ mod tests {
             }],
         };
         assert!(serde_json::to_string(&bad).is_err());
+    }
+    /// Integer JSON literals (e.g. `"L": 6000`) re-serialize as `6000.0`; compare numerically.
+    fn numbers_as_f64(v: serde_json::Value) -> serde_json::Value {
+        use serde_json::Value;
+        match v {
+            Value::Number(n) => n
+                .as_f64()
+                .and_then(serde_json::Number::from_f64)
+                .map_or(Value::Null, Value::Number),
+            Value::Array(items) => Value::Array(items.into_iter().map(numbers_as_f64).collect()),
+            Value::Object(map) => {
+                Value::Object(map.into_iter().map(|(k, v)| (k, numbers_as_f64(v))).collect())
+            }
+            other => other,
+        }
+    }
+
+    #[test]
+    fn test_input_without_optional_constraints_roundtrips_identically() {
+        let text = include_str!("../tests/fixtures/sample_trouser_and_circle.json");
+        let original: serde_json::Value = serde_json::from_str(text).expect("fixture json");
+        let spec: InputSpec = serde_json::from_str(text).expect("fixture input spec");
+        assert!(spec.forbidden_zones.is_empty());
+        assert!(spec.pieces.iter().all(|p| p.allowed_angles_deg.is_none()));
+        let reserialized = serde_json::to_value(&spec).expect("serialize");
+        assert_eq!(numbers_as_f64(original), numbers_as_f64(reserialized));
+        let text_out = serde_json::to_string(&spec).expect("serialize");
+        assert!(!text_out.contains("forbidden_zones"));
+        assert!(!text_out.contains("allowed_angles_deg"));
+    }
+
+    #[test]
+    fn test_optional_constraints_roundtrip_and_zone_shape_exclusivity() {
+        let text = r#"{
+            "L": 1000, "W": 500,
+            "pieces": [
+                {"id": "A", "quantity": 1, "vertices": [[0,0],[10,0],[10,10]],
+                 "allowed_angles_deg": [[357.0, 3.0], [90.0, 90.0]]},
+                {"id": "B", "quantity": 2, "radius": 5}
+            ],
+            "forbidden_zones": [
+                {"vertices": [[100,100],[120,100],[120,120]]},
+                {"center": [300, 200], "radius": 15}
+            ]
+        }"#;
+        let spec: InputSpec = serde_json::from_str(text).expect("parse");
+        assert_eq!(spec.forbidden_zones.len(), 2);
+        assert_eq!(
+            spec.forbidden_zones[1],
+            ObstacleZone::Circle { center: [300.0, 200.0], radius: 15.0 }
+        );
+        assert_eq!(
+            spec.pieces[0].allowed_angles_deg,
+            Some(vec![[357.0, 3.0], [90.0, 90.0]])
+        );
+        let value = serde_json::to_value(&spec).expect("serialize");
+        let back: InputSpec = serde_json::from_value(value.clone()).expect("reparse");
+        assert_eq!(serde_json::to_value(&back).expect("serialize"), value);
+        assert!(value["pieces"][1].get("allowed_angles_deg").is_none());
+
+        for bad in [
+            r#"{"vertices": [[0,0],[1,0],[1,1]], "radius": 3}"#,
+            r#"{"center": [0, 0]}"#,
+            r#"{"radius": 3}"#,
+            r#"{}"#,
+        ] {
+            assert!(serde_json::from_str::<ObstacleZone>(bad).is_err(), "accepted {bad}");
+        }
+    }
+
+    #[test]
+    fn test_bench_summary_job_id_is_optional() {
+        let mut summary = BenchSummary::from_records(Vec::new(), 7, 250);
+        assert_eq!(summary.job_id, None);
+        let json = serde_json::to_string(&summary).expect("serialize");
+        assert!(!json.contains("job_id"));
+        let back: BenchSummary = serde_json::from_str(&json).expect("parse");
+        assert_eq!(back.job_id, None);
+        summary.job_id = Some(42);
+        let json = serde_json::to_string(&summary).expect("serialize");
+        let back: BenchSummary = serde_json::from_str(&json).expect("parse");
+        assert_eq!(back.job_id, Some(42));
+    }
+
+    #[test]
+    fn test_safe_sheet_area_guards_non_finite_and_overflow() {
+        assert_eq!(safe_sheet_area(100.0, 50.0), 5000.0);
+        assert_eq!(safe_sheet_area(f64::NAN, 50.0), 0.0);
+        assert_eq!(safe_sheet_area(f64::INFINITY, 50.0), 0.0);
+        assert_eq!(safe_sheet_area(-1.0, 50.0), 0.0);
+        assert_eq!(safe_sheet_area(1e200, 1e200), 0.0);
     }
 }

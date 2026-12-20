@@ -1,4 +1,4 @@
-import React, { useEffect, useMemo, useState } from "react";
+import React, { useCallback, useEffect, useId, useMemo, useRef, useState } from "react";
 import {
   Lock,
   Unlock,
@@ -11,7 +11,7 @@ import {
   Circle,
   Pentagon,
 } from "lucide-react";
-import type { EditorPlacementState, InputSpec } from "../types/nesting";
+import type { EditorPlacementState, InputSpec, RigidPose } from "../types/nesting";
 import { isCirclePiece } from "../types/nesting";
 import { signedArea2D } from "../lib/coords";
 import { degToRad, radToDeg } from "../lib/rigid";
@@ -33,6 +33,42 @@ interface PieceInspectorProps {
   onUndo: () => void;
   onRedo: () => void;
   onSolveRemaining: () => void;
+  /**
+   * Receives an imperative callback that synchronously commits any typed-but-uncommitted
+   * pose edit to the instance it was typed for. The parent calls it before changing the
+   * selection or starting a canvas interaction, so edits are never lost to unmounts.
+   */
+  flushPendingEditRef?: React.MutableRefObject<(() => void) | null>;
+}
+
+type PoseField = "cx" | "cy" | "deg";
+/** Display precision (decimal places) of the numeric pose fields. */
+const POSE_DISPLAY_DIGITS = 4;
+
+interface EditBuffer {
+  instanceId: string | null;
+  values: Record<PoseField, string>;
+  dirty: readonly PoseField[];
+}
+
+function formatPoseField(pose: RigidPose, field: PoseField): string {
+  const v = field === "cx" ? pose.cx : field === "cy" ? pose.cy : radToDeg(pose.thetaRad);
+  return v.toFixed(POSE_DISPLAY_DIGITS);
+}
+
+function formatPose(pose: RigidPose | null): Record<PoseField, string> {
+  return {
+    cx: pose ? formatPoseField(pose, "cx") : "",
+    cy: pose ? formatPoseField(pose, "cy") : "",
+    deg: pose ? formatPoseField(pose, "deg") : "",
+  };
+}
+
+/** Parses a typed numeric field; blank or non-finite text is rejected (never coerced to 0). */
+function parseField(text: string): number | null {
+  if (text.trim() === "") return null;
+  const n = Number(text);
+  return Number.isFinite(n) ? n : null;
 }
 
 export const PieceInspector: React.FC<PieceInspectorProps> = ({
@@ -51,7 +87,9 @@ export const PieceInspector: React.FC<PieceInspectorProps> = ({
   onUndo,
   onRedo,
   onSolveRemaining,
+  flushPendingEditRef,
 }) => {
+  const fieldIdPrefix = useId();
   const pieceMap = useMemo(() => {
     const map = new Map(input.pieces.map((p) => [p.id, p]));
     return map;
@@ -65,43 +103,111 @@ export const PieceInspector: React.FC<PieceInspectorProps> = ({
   const selectedPieceDef = selectedState ? pieceMap.get(selectedState.piece_id) : undefined;
   const selectedIsCircle = selectedPieceDef ? isCirclePiece(selectedPieceDef) : false;
 
-  const [cxInput, setCxInput] = useState("");
-  const [cyInput, setCyInput] = useState("");
-  const [degInput, setDegInput] = useState("");
+  const [edit, setEditState] = useState<EditBuffer>({
+    instanceId: null,
+    values: formatPose(null),
+    dirty: [],
+  });
+  // Synchronous mirror of `edit` so the imperative flush sees keystrokes before React re-renders.
+  const editRef = useRef(edit);
+  const setEdit = useCallback((next: EditBuffer) => {
+    editRef.current = next;
+    setEditState(next);
+  }, []);
+
+  const contextRef = useRef({ state: selectedState, isCircle: selectedIsCircle, isSolving });
+  contextRef.current = { state: selectedState, isCircle: selectedIsCircle, isSolving };
+
+  const selectedId = selectedState?.instanceId ?? null;
+  const pose = selectedState?.pose ?? null;
+  const poseCx = pose?.cx;
+  const poseCy = pose?.cy;
+  const poseTheta = pose?.thetaRad;
+
+  // Refresh displayed values from the authoritative pose. Fields the user is still editing on
+  // the same instance keep their typed text; a selection change discards nothing because the
+  // parent flushes pending edits before reselecting.
+  useEffect(() => {
+    const prev = editRef.current;
+    const currentPose = contextRef.current.state?.pose ?? null;
+    const keepDirty = prev.instanceId === selectedId && currentPose ? prev.dirty : [];
+    const formatted = formatPose(currentPose);
+    const values = { ...formatted };
+    for (const f of keepDirty) values[f] = prev.values[f];
+    setEdit({ instanceId: selectedId, values, dirty: keepDirty });
+  }, [selectedId, poseCx, poseCy, poseTheta, setEdit]);
+
+  const commitPendingEdit = useCallback(() => {
+    const buf = editRef.current;
+    if (buf.dirty.length === 0) return;
+    const { state, isCircle, isSolving: solving } = contextRef.current;
+    if (!state || state.instanceId !== buf.instanceId || !state.pose || state.locked || solving) {
+      setEdit({ ...buf, values: formatPose(state?.pose ?? null), dirty: [] });
+      return;
+    }
+    const base = state.pose;
+    const isDirty = (f: PoseField) => buf.dirty.includes(f);
+    const cx = isDirty("cx") ? parseField(buf.values.cx) : base.cx;
+    const cy = isDirty("cy") ? parseField(buf.values.cy) : base.cy;
+    const deg = isDirty("deg") && !isCircle ? parseField(buf.values.deg) : null;
+    if (cx === null || cy === null || (isDirty("deg") && !isCircle && deg === null)) {
+      setEdit({ ...buf, values: formatPose(base), dirty: [] });
+      return;
+    }
+    // Untouched fields keep the exact pose value, so display rounding never mutates geometry.
+    const thetaRad = isCircle ? 0 : deg !== null ? degToRad(deg) : base.thetaRad;
+    const next: RigidPose = { cx, cy, thetaRad };
+    setEdit({ instanceId: buf.instanceId, values: formatPose(next), dirty: [] });
+    if (cx === base.cx && cy === base.cy && thetaRad === base.thetaRad) return;
+    onCommitPoseEdit(state.instanceId, next);
+  }, [onCommitPoseEdit, setEdit]);
 
   useEffect(() => {
-    if (selectedState?.pose) {
-      setCxInput(selectedState.pose.cx.toFixed(2));
-      setCyInput(selectedState.pose.cy.toFixed(2));
-      setDegInput(radToDeg(selectedState.pose.thetaRad).toFixed(2));
-    } else {
-      setCxInput("");
-      setCyInput("");
-      setDegInput("");
-    }
-  }, [selectedState?.instanceId, selectedState?.pose?.cx, selectedState?.pose?.cy, selectedState?.pose?.thetaRad]);
+    if (!flushPendingEditRef) return;
+    flushPendingEditRef.current = commitPendingEdit;
+    return () => {
+      if (flushPendingEditRef.current === commitPendingEdit) flushPendingEditRef.current = null;
+    };
+  }, [flushPendingEditRef, commitPendingEdit]);
 
-  const commitNumericInputs = () => {
-    if (!selectedState || !selectedState.pose || selectedState.locked || isSolving) return;
-    const cx = Number(cxInput);
-    const cy = Number(cyInput);
-    const deg = selectedIsCircle ? 0 : Number(degInput);
-    if (!Number.isFinite(cx) || !Number.isFinite(cy) || !Number.isFinite(deg)) {
-      setCxInput(selectedState.pose.cx.toFixed(2));
-      setCyInput(selectedState.pose.cy.toFixed(2));
-      setDegInput(radToDeg(selectedState.pose.thetaRad).toFixed(2));
-      return;
-    }
-    const nextTheta = selectedIsCircle ? 0 : degToRad(deg);
-    if (
-      Math.abs(cx - selectedState.pose.cx) < 1e-6 &&
-      Math.abs(cy - selectedState.pose.cy) < 1e-6 &&
-      Math.abs(nextTheta - selectedState.pose.thetaRad) < 1e-6
-    ) {
-      return;
-    }
-    onCommitPoseEdit(selectedState.instanceId, { cx, cy, thetaRad: nextTheta });
+  const handleFieldChange = (field: PoseField, text: string) => {
+    const buf = editRef.current;
+    setEdit({
+      ...buf,
+      values: { ...buf.values, [field]: text },
+      dirty: buf.dirty.includes(field) ? buf.dirty : [...buf.dirty, field],
+    });
   };
+
+  const handleFieldKeyDown = (field: PoseField, e: React.KeyboardEvent<HTMLInputElement>) => {
+    if (e.key === "Enter") {
+      commitPendingEdit();
+    } else if (e.key === "Escape") {
+      const buf = editRef.current;
+      const p = contextRef.current.state?.pose ?? null;
+      if (!p) return;
+      setEdit({
+        ...buf,
+        values: { ...buf.values, [field]: formatPoseField(p, field) },
+        dirty: buf.dirty.filter((f) => f !== field),
+      });
+    }
+  };
+
+  const fieldInputProps = (field: PoseField) => ({
+    id: `${fieldIdPrefix}-${field}`,
+    type: "number" as const,
+    step: "any",
+    value: edit.values[field],
+    disabled: !selectedState || selectedState.locked || isSolving,
+    "aria-invalid": edit.dirty.includes(field) && parseField(edit.values[field]) === null,
+    onChange: (e: React.ChangeEvent<HTMLInputElement>) => handleFieldChange(field, e.target.value),
+    onBlur: commitPendingEdit,
+    onKeyDown: (e: React.KeyboardEvent<HTMLInputElement>) => handleFieldKeyDown(field, e),
+    className: `w-full bg-slate-900 border rounded px-2 py-1 text-xs font-mono-num text-slate-100 disabled:opacity-50 ${
+      edit.dirty.includes(field) ? "border-cyan-500" : "border-slate-700"
+    }`,
+  });
 
   const rotateSelectedBy = (deltaDeg: number) => {
     if (!selectedState || !selectedState.pose || selectedState.locked || selectedIsCircle || isSolving) {
@@ -216,56 +322,29 @@ export const PieceInspector: React.FC<PieceInspectorProps> = ({
               </div>
 
               <div className="grid grid-cols-2 gap-2">
-                <label className="space-y-0.5">
-                  <span className="text-[10px] text-slate-400">Centroid X (mm)</span>
-                  <input
-                    type="number"
-                    step="1"
-                    value={cxInput}
-                    disabled={selectedState.locked || isSolving}
-                    onChange={(e) => setCxInput(e.target.value)}
-                    onBlur={commitNumericInputs}
-                    onKeyDown={(e) => {
-                      if (e.key === "Enter") commitNumericInputs();
-                    }}
-                    className="w-full bg-slate-900 border border-slate-700 rounded px-2 py-1 text-xs font-mono-num text-slate-100 disabled:opacity-50"
-                  />
-                </label>
-                <label className="space-y-0.5">
-                  <span className="text-[10px] text-slate-400">Centroid Y (mm)</span>
-                  <input
-                    type="number"
-                    step="1"
-                    value={cyInput}
-                    disabled={selectedState.locked || isSolving}
-                    onChange={(e) => setCyInput(e.target.value)}
-                    onBlur={commitNumericInputs}
-                    onKeyDown={(e) => {
-                      if (e.key === "Enter") commitNumericInputs();
-                    }}
-                    className="w-full bg-slate-900 border border-slate-700 rounded px-2 py-1 text-xs font-mono-num text-slate-100 disabled:opacity-50"
-                  />
-                </label>
+                <div className="space-y-0.5">
+                  <label htmlFor={`${fieldIdPrefix}-cx`} className="text-[10px] text-slate-400">
+                    Centroid X (mm)
+                  </label>
+                  <input {...fieldInputProps("cx")} />
+                </div>
+                <div className="space-y-0.5">
+                  <label htmlFor={`${fieldIdPrefix}-cy`} className="text-[10px] text-slate-400">
+                    Centroid Y (mm)
+                  </label>
+                  <input {...fieldInputProps("cy")} />
+                </div>
               </div>
 
               {!selectedIsCircle && (
                 <div className="space-y-1.5">
                   <div className="flex items-end gap-2">
-                    <label className="flex-1 space-y-0.5">
-                      <span className="text-[10px] text-slate-400">Angle θ (0°..360° CCW)</span>
-                      <input
-                        type="number"
-                        step="1"
-                        value={degInput}
-                        disabled={selectedState.locked || isSolving}
-                        onChange={(e) => setDegInput(e.target.value)}
-                        onBlur={commitNumericInputs}
-                        onKeyDown={(e) => {
-                          if (e.key === "Enter") commitNumericInputs();
-                        }}
-                        className="w-full bg-slate-900 border border-slate-700 rounded px-2 py-1 text-xs font-mono-num text-slate-100 disabled:opacity-50"
-                      />
-                    </label>
+                    <div className="flex-1 space-y-0.5">
+                      <label htmlFor={`${fieldIdPrefix}-deg`} className="text-[10px] text-slate-400">
+                        Angle θ (0°..360° CCW)
+                      </label>
+                      <input {...fieldInputProps("deg")} />
+                    </div>
                     <button
                       type="button"
                       disabled={selectedState.locked || isSolving}
@@ -296,7 +375,8 @@ export const PieceInspector: React.FC<PieceInspectorProps> = ({
           )
         ) : (
           <div className="text-xs text-slate-500">
-            Click a piece on the canvas to drag, rotate (CCW), lock (`L`), or edit coordinates.
+            Click a piece on the canvas to drag, rotate (CCW), lock (`L`), nudge (arrow keys:
+            1 mm, Shift 10 mm, Alt 0.1 mm), turn (`[` / `]`), or edit coordinates.
           </div>
         )}
       </div>

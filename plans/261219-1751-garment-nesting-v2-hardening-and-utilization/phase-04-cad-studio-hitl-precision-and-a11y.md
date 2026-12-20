@@ -1,7 +1,7 @@
 ---
 phase: 4
 title: "CAD Studio State Integrity, Precision HITL & WCAG A11y"
-status: pending
+status: completed
 priority: P1
 effort: "3h"
 dependencies: [1, 3]
@@ -36,23 +36,23 @@ Eliminate React upload crashes, CSV formula injection, async validation/navigati
 
 ## Tasks & Steps
 
-- [ ] Create `web/src/components/ErrorBoundary.tsx` and wrap `<App />` in `web/src/main.tsx`.
-- [ ] Update `web/src/types/nesting.ts`, `web/src/lib/rigid.ts`, and `web/src/lib/api.ts`:
+- [x] Create `web/src/components/ErrorBoundary.tsx` and wrap `<App />` in `web/src/main.tsx`.
+- [x] Update `web/src/types/nesting.ts`, `web/src/lib/rigid.ts`, and `web/src/lib/api.ts`:
   - Add `validateUploadedInputSpec` (deeply validating `pieces`, `forbidden_zones`, and `allowed_angles_deg`), `validateUploadedOutputSpec`, and `validateUploadedBenchSummary`.
   - Enforce `signedArea2D(q) > 0` in `extractRigidPose`, compare all vertices in `matchesLocked`, fix centroid-offset clamping in `createNewCompleteSet`, and add `renumberSetIdsContiguous` (preserving `set_id <= 0` so invalid IDs are never masked).
   - Add `AbortSignal` + `?job_id=` support on dataset/bench fetches, checked `{ stopped }` returns on `stopSolve`/`stopBench`, and missing-terminal-frame error reporting in `streamPostSse`.
-- [ ] Refactor `web/src/App.tsx`:
+- [x] Refactor `web/src/App.tsx`:
   - Enforce `10 MB` `file.size` cap on JSON uploads before `file.text()`.
   - Implement `cancelPendingValidation()` and `validationError` state (eliminating permanent `"Validating..."` freeze), guard async loads with `loadAbortRef` + `inputDocIdRef`, push pre-solve Undo snapshot on first `onProgress`, and confirm before clearing locks.
   - Keep `<BenchmarkView />` mounted via CSS `hidden` with **symmetric** solve<->bench coordination (`onBeforeStartSweep` aborts CAD solve; starting CAD solve aborts any running bench sweep).
   - Invoke `flushPendingInspectorEditRef.current?.()` synchronously at the top of `handleSelectInstance` and `handleBeginInteraction` (prior to capturing `preInteractionSnapshotRef`).
   - Gate `Escape` for `complianceOpen` BEFORE `isTypingTarget || isSolving`, suppress all CAD keyboard shortcuts (`Arrow` `1 / 10 / 0.1 mm`, `[`/`]`, `L`, `R`, `Ctrl+Z/Y`) whenever `activeTab !== "studio" || complianceOpen`, and run `renumberSetIdsContiguous` BEFORE `runValidationNow` during export.
-- [ ] Upgrade `web/src/components/PieceInspector.tsx` with per-field `dirtyFields`, `.toFixed(4)` display precision, and imperative `flushPendingEdit()` ref callback so unedited `onBlur` never mutates poses and canvas `pointerdown` commits typed edits cleanly to the original `instanceId`.
-- [ ] Upgrade `web/src/components/CadCanvas.tsx`: uniform `getScreenCTM().inverse()` pan, typing/button-safe `Space` pan + `window` `blur` reset, `onPointerCancel` + `onLostPointerCapture` + `touch-none`, native `{ passive: false }` `wheel` listener, `React.memo(PlacedPieceGlyph)` with concave-interior label placement & dense-sheet culling, red/magenta highlighting for `ForbiddenZoneViolation`/`AngleConstraintViolation`, and read-only hatched SVG rendering of `input.forbidden_zones`.
-- [ ] Upgrade `ViolationList.tsx`, `SolverPanel.tsx`, `BenchmarkView.tsx`, `ComplianceDrawer.tsx`, and `index.css`:
+- [x] Upgrade `web/src/components/PieceInspector.tsx` with per-field `dirtyFields`, `.toFixed(4)` display precision, and imperative `flushPendingEdit()` ref callback so unedited `onBlur` never mutates poses and canvas `pointerdown` commits typed edits cleanly to the original `instanceId`.
+- [x] Upgrade `web/src/components/CadCanvas.tsx`: uniform `getScreenCTM().inverse()` pan, typing/button-safe `Space` pan + `window` `blur` reset, `onPointerCancel` + `onLostPointerCapture` + `touch-none`, native `{ passive: false }` `wheel` listener, `React.memo(PlacedPieceGlyph)` with concave-interior label placement & dense-sheet culling, red/magenta highlighting for `ForbiddenZoneViolation`/`AngleConstraintViolation`, and read-only hatched SVG rendering of `input.forbidden_zones`.
+- [x] Upgrade `ViolationList.tsx`, `SolverPanel.tsx`, `BenchmarkView.tsx`, `ComplianceDrawer.tsx`, and `index.css`:
   - Refactor `ViolationList.tsx` rows to `<div>` with sibling Focus & Snap `<button>`s disabled during `isValidating || isSolving`, handling zero-distance overlaps (`witness_a == witness_b`) via guarded centroid separation or disabled tooltip (zero `NaN` crashes) and clamping `OutOfBounds` to `[0.002, dim - 0.002]` (or `0.0` for exact-fit).
   - Associate `<label htmlFor>` controls in `SolverPanel.tsx`; in `BenchmarkView.tsx`, capture `job_id` on `progress` frames, enforce `10 MB` cap + `validateUploadedBenchSummary`, neutralize CSV formula injection (`=`, `+`, `-`, `@`, `\t`, `\r`), add search/0-set filter + pagination + `<button>` `aria-sort` + exact even-`n` median; add `ComplianceDrawer` dialog ARIA + focus restoration + tab roles + reduced-motion CSS.
-- [ ] Add Vitest unit tests in `web/src/lib/rigid.test.ts` verifying malformed tuple/`forbidden_zones`/quantity upload rejection, `validateUploadedBenchSummary`, reflected CW polygon `extractRigidPose === null`, asymmetric `createNewCompleteSet` in-bounds staging, full-vertex `matchesLocked`, and `renumberSetIdsContiguous` (preserving `set_id <= 0`).
+- [x] Add Vitest unit tests in `web/src/lib/rigid.test.ts` verifying malformed tuple/`forbidden_zones`/quantity upload rejection, `validateUploadedBenchSummary`, reflected CW polygon `extractRigidPose === null`, asymmetric `createNewCompleteSet` in-bounds staging, full-vertex `matchesLocked`, and `renumberSetIdsContiguous` (preserving `set_id <= 0`).
 
 ## Verification
 
