@@ -1,0 +1,23 @@
+[package]
+name = "nesting-server"
+version = "0.1.0"
+edition = "2021"
+license = "MIT"
+
+[dependencies]
+axum = "0.7"
+nesting-core = { path = "../nesting-core" }
+serde = { version = "1", features = ["derive"] }
+serde_json = "1"
+tokio = { version = "1", features = ["rt-multi-thread", "macros", "sync", "signal", "time", "net", "fs"] }
+tokio-stream = "0.1"
+tower-http = { version = "0.5", features = ["cors", "fs", "limit"] }
+
+[dev-dependencies]
+http-body-util = "0.1"
+tower = { version = "0.4", features = ["util"] }
+
+[profile.release]
+opt-level = 3
+lto = "thin"
+codegen-units = 1

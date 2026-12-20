@@ -1,0 +1,7 @@
+target/
+node_modules/
+web/dist/
+data/ITHackathon/
+*.log
+.DS_Store
+Thumbs.db

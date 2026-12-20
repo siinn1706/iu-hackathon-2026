@@ -1,0 +1,13 @@
+[package]
+name = "nesting-core"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+
+[dependencies]
+fastrand = "2.1"
+rayon = "1.10"
+serde = { version = "1", features = ["derive"] }
+serde_json = { version = "1", features = ["raw_value"] }
+smallvec = "1.13"
+thiserror = "2"
